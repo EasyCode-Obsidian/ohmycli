@@ -54,6 +54,7 @@ export class Store {
         metric_id INTEGER REFERENCES metrics(id)
       );
       CREATE INDEX IF NOT EXISTS events_session ON events(session_id, id);
+      CREATE TABLE IF NOT EXISTS addon_views (event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS artifacts (
         id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), label TEXT NOT NULL,
         text TEXT NOT NULL, hash TEXT NOT NULL, created_at TEXT NOT NULL
@@ -163,17 +164,21 @@ export class Store {
       id: row.id as number, kind: row.kind as string, data: JSON.parse(row.data as string), createdAt: row.created_at as string,
     }));
   }
+  saveDisplay(eventId:number, display:unknown) {
+    this.db.prepare('INSERT INTO addon_views (event_id,data) VALUES (?,?)').run(eventId,JSON.stringify(display));
+  }
   recentEvents(sessionId: string, limit = 150): ConversationEvent[] {
-    return this.db.prepare(`SELECT e.id, e.kind, e.data, e.created_at, e.estimated_tokens,
+    return this.db.prepare(`SELECT e.id, e.kind, e.data, e.created_at, e.estimated_tokens, views.data AS display,
       json_extract(m.data, '$.durationMs') AS model_ms,
       json_extract(m.data, '$.turnSpeed') AS turn_speed,
       json_extract(r.data, '$.durationMs') AS run_ms,
       json_extract(r.data, '$.toolCalls') AS run_tools
       FROM (SELECT * FROM events WHERE session_id=? ORDER BY id DESC LIMIT ?) e
+      LEFT JOIN addon_views views ON views.event_id = e.id
       LEFT JOIN metrics m ON m.id = e.metric_id
       LEFT JOIN runs r ON r.id = json_extract(m.data, '$.runId') AND json_extract(r.data, '$.replyEventId') = e.id
       ORDER BY e.id`).all(sessionId, limit).map(row => ({
-      id: row.id as number, kind: row.kind as string, data: JSON.parse(row.data as string), createdAt: row.created_at as string,
+      id: row.id as number, kind: row.kind as string, data: row.display ? {...JSON.parse(row.data as string), display:JSON.parse(row.display as string)} : JSON.parse(row.data as string), createdAt: row.created_at as string,
       ...(typeof row.estimated_tokens === 'number' && row.estimated_tokens > 0 ? { estimatedTokens: row.estimated_tokens } : {}),
       ...(typeof row.model_ms === 'number' ? { modelDurationMs: row.model_ms } : {}),
       ...(typeof row.turn_speed === 'string' ? { turnSpeed: JSON.parse(row.turn_speed) } : {}),

@@ -52,8 +52,8 @@ export class ToolCatalog {
   project(session: Session, tools: ToolDefinition[], workspace: Workspace): ToolDefinition[] {
     const { frame, state } = session;
     if (!frame.rangeEditsEnabled && needsRangeEdits(session)) frame.rangeEditsEnabled = true;
-    const enabled = new Set(frame.toolNames ?? initialToolNames(tools.map(tool => tool.name), workspace.isGitRepository()));
     const available = new Map(tools.map(tool => [tool.name, tool]));
+    const enabled = new Set(frame.toolNames?.filter(name => available.has(name)) ?? initialToolNames([...available.keys()], workspace.isGitRepository()));
     for (const name of ['workspace_apply', 'command_run', 'skill_list', 'mcp_tools']) {
       if (!frame.toolProfile && available.has(name)) enabled.add(name);
     }

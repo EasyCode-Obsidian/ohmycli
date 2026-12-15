@@ -34,6 +34,10 @@ npm run check
 | 验证终端交互 | `npm run test:ui` |
 | 打包并试运行当前平台的便携版 | `npm run release:pack -- -NativeOnly`（PowerShell 7.4+、tar，需联网下载运行时） |
 
+### 插件与 SDK
+
+两个 SDK 在 `packages/sdk` 和 `packages/ui`。运行 `npm run build:sdk` 后可单独调试测试；`npm run check` 还会检查[简报示例](examples/briefing/src/index.tsx)的类型。新增工具时优先考虑[插件](docs/addons.md)，验证未信任、禁用、取消和按需发现路径。宿主接口变更请同步更新两个语言版本的指南。
+
 ### 提交 Pull Request
 
 - 一个 PR 解决一个问题，关联 Issue，说明用户能观察到的变化以及验证命令和结果。修复问题时，请在 `test/` 增加能复现原问题的回归测试。
@@ -74,6 +78,10 @@ npm run check
 | Check context selection | `node --import tsx --test test/context-cost.test.ts` |
 | Test the terminal UI | `npm run test:ui` |
 | Package and smoke-test the native portable build | `npm run release:pack -- -NativeOnly` (PowerShell 7.4+, tar, and network access for the runtime download) |
+
+### Addons and SDKs
+
+The SDKs live under `packages/sdk` and `packages/ui`. Run `npm run build:sdk` before individual tests. `npm run check` also type-checks the [briefing example](examples/briefing/src/index.tsx). Prefer [addons](docs/addons.en.md) for new capabilities. Cover untrusted, disabled, cancelled and lazy discovery paths, and update both guides for host API changes.
 
 ### Open a pull request
 

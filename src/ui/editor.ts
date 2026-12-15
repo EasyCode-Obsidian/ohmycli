@@ -4,11 +4,15 @@ const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const boundaries = (text: string): number[] => [...segments.segment(text)].map(segment => segment.index).concat(text.length);
 export function editInput(state: EditorState, input: string, key: EditorKey): EditorState {
   const { text, cursor } = state;
-  const points = boundaries(text);
-  const previous = points.filter(i => i < cursor).at(-1) ?? 0;
-  const next = points.find(i => i > cursor) ?? text.length;
-  if (key.leftArrow) return { text, cursor: previous };
-  if (key.rightArrow) return { text, cursor: next };
+  if (key.leftArrow || key.backspace) {
+    const previous = segments.segment(text).containing(cursor - 1)?.index ?? 0;
+    return { text: key.leftArrow ? text : text.slice(0, previous) + text.slice(cursor), cursor: previous };
+  }
+  if (key.rightArrow || key.delete) {
+    const segment = segments.segment(text).containing(cursor);
+    const next = segment ? segment.index + segment.segment.length : text.length;
+    return key.rightArrow ? { text, cursor: next } : { text: text.slice(0, cursor) + text.slice(next), cursor };
+  }
   if (key.upArrow || key.downArrow) {
     const start = cursor === 0 ? 0 : text.lastIndexOf('\n', cursor - 1) + 1;
     const endIndex = text.indexOf('\n', cursor);
@@ -18,13 +22,12 @@ export function editInput(state: EditorState, input: string, key: EditorKey): Ed
     const targetStart = key.upArrow ? (start <= 1 ? 0 : text.lastIndexOf('\n', start - 2) + 1) : end + 1;
     const targetEnd = key.upArrow ? start - 1 : text.indexOf('\n', targetStart);
     const target = text.slice(targetStart, targetEnd < 0 ? text.length : targetEnd);
-    const offset = boundaries(target)[Math.min(column, [...segments.segment(target)].length)] ?? target.length;
+    const offset = boundaries(target)[column] ?? target.length;
     return { text, cursor: targetStart + offset };
   }
   if (key.home || key.ctrl && input === 'a') return { text, cursor: cursor === 0 ? 0 : text.lastIndexOf('\n', cursor - 1) + 1 };
   if (key.end || key.ctrl && input === 'e') { const end = text.indexOf('\n', cursor); return { text, cursor: end < 0 ? text.length : end }; }
-  if (key.backspace) return { text: text.slice(0, previous) + text.slice(cursor), cursor: previous };
-  if (key.delete) return { text: text.slice(0, cursor) + text.slice(next), cursor };
+
   if (key.ctrl && input === 'u') { const start = cursor === 0 ? 0 : text.lastIndexOf('\n', cursor - 1) + 1; return { text: text.slice(0, start) + text.slice(cursor), cursor: start }; }
   if (key.ctrl && input === 'w') { const start = text.slice(0, cursor).replace(/\S+\s*$/u, '').length; return { text: text.slice(0, start) + text.slice(cursor), cursor: start }; }
   if (key.ctrl && input !== 'j') return state;

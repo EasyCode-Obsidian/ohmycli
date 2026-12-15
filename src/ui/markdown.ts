@@ -1,4 +1,4 @@
-import { tr } from '../i18n.js';
+import { locale, tr } from '../i18n.js';
 import { marked, type Token, type Tokens } from 'marked';
 import { common, createLowlight } from 'lowlight';
 import { decodeHTML } from 'entities';
@@ -171,7 +171,10 @@ function renderTable(table: Tokens.Table, width: number, key: string, tolerantLa
   return output;
 }
 
-function blocks(tokens: Token[], width: number, key: string, depth: number, tolerantLabels: boolean, proseWidth: number): DisplayLine[] {
+export type MarkdownCache = Array<{signature: string; rows: DisplayLine[]} | undefined>;
+
+function blocks(tokens: Token[], width: number, key: string, depth: number, tolerantLabels: boolean, proseWidth: number, cache?: MarkdownCache): DisplayLine[] {
+  if (cache) cache.length = tokens.length;
   const textWidth = Math.min(width, proseWidth);
   if (depth > 16) return wrap([span(tokens.map(token => token.raw).join(''))], textWidth, key);
   const output: DisplayLine[] = [];
@@ -180,6 +183,13 @@ function blocks(tokens: Token[], width: number, key: string, depth: number, tole
     const token = tokens[index]!; const blockKey = `${key}:block:${index}`;
     if (token.type === 'space' || token.type === 'def') { if (token.type === 'space') gap(); continue; }
     if (output.length) gap();
+    const signature = cache ? JSON.stringify([key, width, tolerantLabels, proseWidth, locale(), token]) : '';
+    const existing = cache?.[index];
+    if (existing && existing.signature === signature) {
+      output.push(...existing.rows);
+      continue;
+    }
+    const start = output.length;
     switch (token.type) {
       case 'heading': {
         const heading = token as Tokens.Heading;
@@ -232,14 +242,15 @@ function blocks(tokens: Token[], width: number, key: string, depth: number, tole
       case 'html': output.push(...wrap([span(decodeHTML(String(token.text ?? token.raw)))], textWidth, blockKey)); break;
       default: output.push(...wrap([span(decodeHTML(String((token as Tokens.Generic).text ?? token.raw)))], textWidth, blockKey));
     }
+    if (cache) cache[index] = {signature, rows: output.slice(start)};
   }
   while (output.at(-1)?.text === '') output.pop();
   return output;
 }
 
-export function markdownLines(source: string, width: number, anchorKey = 'markdown', options: { tolerantLabels?: boolean; proseWidth?: number } = {}): DisplayLine[] {
+export function markdownLines(source: string, width: number, anchorKey = 'markdown', options: { tolerantLabels?: boolean; proseWidth?: number; cache?: MarkdownCache | undefined } = {}): DisplayLine[] {
   const text = terminalText(source);
   const proseWidth = Math.min(width, options.proseWidth ?? width);
-  try { return blocks(marked.lexer(text, { gfm: true, breaks: true }), Math.max(1, width), anchorKey, 0, options.tolerantLabels ?? false, Math.max(1, proseWidth)); }
+  try { return blocks(marked.lexer(text, { gfm: true, breaks: true }), Math.max(1, width), anchorKey, 0, options.tolerantLabels ?? false, Math.max(1, proseWidth), options.cache); }
   catch { return wrap([span(text)], proseWidth, anchorKey); }
 }

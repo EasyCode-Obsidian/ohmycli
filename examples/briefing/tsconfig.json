@@ -1,0 +1,11 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "jsx": "react-jsx",
+    "jsxImportSource": "@ohmycli/ui",
+    "strict": true,
+    "noEmit": true
+  },
+  "include": ["src"]
+}

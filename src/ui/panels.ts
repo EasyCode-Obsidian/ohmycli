@@ -9,6 +9,7 @@ import type { CommandStream } from '../command.js';
 import type { Store } from '../store.js';
 import type { BackgroundJob, ChangeSet, ContextBreakdown, Instruction, Memory, Metrics, QueuedMessage, Session, TaskState, WorkingEntry } from '../types.js';
 import type { Panel } from './chrome.js';
+import type { CompletionItem } from './commands.js';
 import { truncateCells } from './layout.js';
 import { elapsedLabel } from './motion.js';
 import { blank, framed, lines, number, oneLine, piece, prefixedLines, properties, rowSpans, section, styled, type DisplayLine, type Field, type Tone } from './display.js';
@@ -267,7 +268,7 @@ function runLines(run: ReturnType<typeof sessionEfficiency>['latestRun'], width:
   ], width, 'usage:run:details')] : [];
 }
 
-export function panelLines(panel: Exclude<Panel, 'chat' | 'running' | 'settings' | 'interfaces'>, data: SessionView, width: number, rows: number, selection: number, budget: ContextBudgetPresentation): DisplayLine[] {
+export function panelLines(panel: Exclude<Panel, 'chat' | 'running' | 'settings' | 'interfaces'>, data: SessionView, width: number, rows: number, selection: number, budget: ContextBudgetPresentation, commands: CompletionItem[] = []): DisplayLine[] {
   const { changes, memories } = data;
   switch (panel) {
     case 'sessions': return sessionLines(data, width, rows, selection);
@@ -288,7 +289,7 @@ export function panelLines(panel: Exclude<Panel, 'chat' | 'running' | 'settings'
         ];
       }) : lines(tr('当前会话没有记忆。可用 /history 关键词 查找历史原文。'), width, 'muted', 'memory:empty'))];
     case 'metrics': return usageLines(data, width);
-    case 'help': return helpLines(width);
+    case 'help': return helpLines(width, commands);
   }
 }
 
@@ -539,7 +540,10 @@ const helpSections = localized((): { title: string; entries: [string, string][] 
   ] },
 ]);
 
-function helpLines(width: number): DisplayLine[] {
+function helpLines(width: number, commands: CompletionItem[]): DisplayLine[] {
+  const groups = [...helpSections()];
+  if (commands.length) groups.push({ title: locale() === 'zh' ? '插件命令 · /help <名称>' : 'Addon commands · /help <name>',
+    entries: commands.map(item => [[item.name, ...item.aliases ?? []].join(' · '), [item.description, item.arguments].filter(Boolean).join(' ')]) });
   const group = ({ title, entries }: ReturnType<typeof helpSections>[number], available: number): DisplayLine[] => {
     const key = 'help:' + title;
     const shortcutWidth = Math.min(29, Math.floor(available * 0.48));
@@ -555,8 +559,8 @@ function helpLines(width: number): DisplayLine[] {
       ], row.anchor));
     }), blank];
   };
-  if (width < 88) return helpSections().flatMap(section => group(section, width));
+  if (width < 88) return groups.flatMap(section => group(section, width));
   const leftWidth = Math.floor((width - 4) / 2);
-  return columns(helpSections().slice(0, 2).flatMap(section => group(section, leftWidth)),
-    helpSections().slice(2).flatMap(section => group(section, width - leftWidth - 4)), leftWidth);
+  return columns(groups.slice(0, 2).flatMap(section => group(section, leftWidth)),
+    groups.slice(2).flatMap(section => group(section, width - leftWidth - 4)), leftWidth);
 }

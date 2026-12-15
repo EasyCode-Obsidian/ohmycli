@@ -32,7 +32,8 @@ test('CLI help, init and schema inspection work without a model key', async t =>
   assert.match((await invoke(['init'], f.root)).stdout, /已初始化/);
   await assert.rejects(invoke(['init'], f.root));
   const schemas = JSON.parse((await invoke(['tools'], f.root)).stdout) as Array<{ name: string; parameters: Record<string, unknown> }>;
-  assert.equal(schemas.length, 40);
+  assert.equal(schemas.length, 41);
+  assert.ok(schemas.some(schema => schema.name === 'askUserQuestion'));
   assert.deepEqual(schemas.filter(schema => schema.name.startsWith('web_')).map(schema => schema.name), ['web_search', 'web_open']);
   assert.ok(schemas.some(s => s.name === 'file_edit'));
   assert.ok(schemas.some(s => s.name === 'command_run'));

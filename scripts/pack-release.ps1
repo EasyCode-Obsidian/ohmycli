@@ -85,9 +85,9 @@ try {
     $env:npm_config_allow_scripts = $null
     $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
     npm run build -- --outDir (Join-Path $app 'dist')
-    Copy-Item -LiteralPath package.json, package-lock.json, README.md, README.en.md, CONTRIBUTING.md, LICENSE, instruction-packs, assets -Destination $app -Recurse
+    Copy-Item -LiteralPath package.json, package-lock.json, README.md, README.en.md, CONTRIBUTING.md, LICENSE, instruction-packs, assets, packages, docs, examples -Destination $app -Recurse
     Set-Location -LiteralPath $app
-    npm ci --omit=dev --ignore-scripts --no-fund --no-audit
+    npm ci --workspaces=false --omit=dev --ignore-scripts --no-fund --no-audit
     if ((node "$app/dist/cli.js" --version) -ne $version) { throw 'CLI and package versions differ.' }
     npm pkg set bundleDependencies=true --json
 
@@ -132,6 +132,9 @@ try {
             }
             if ((& $launcher --version) -ne $version) { throw 'Portable CLI version check failed.' }
             if ((& $launcher -C $smoke --lang en --help | Out-String) -notmatch 'ohmycli setup') { throw 'Portable CLI help check failed.' }
+            & $launcher -C $smoke addon create portable full ts | Out-Null
+            $built = & $launcher -C $smoke addon build portable | Out-String | ConvertFrom-Json
+            if ($built.tools[0].name -ne 'portable_greet') { throw 'Portable addon build failed.' }
         }
         $artifacts += $file
     }

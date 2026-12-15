@@ -1,5 +1,5 @@
-import { tr } from '../i18n.js';
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { locale, tr } from '../i18n.js';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Box, Text, render, useApp, useInput, usePaste, useStdout } from 'ink';
 import { ZodError } from 'zod';
 import { AgentController } from '../controller.js';
@@ -20,7 +20,7 @@ import { blank, properties, section } from './display.js';
 import { editInput, type EditorState } from './editor.js';
 import { extensionEntries, extensionFormRows, extensionLocation, extensionScopeOptions, extensionTitles, mcpDraft, mcpInput,
   type ExtensionDraft, type ExtensionEntry, type ExtensionKind } from './extensions.js';
-import { editorIndexAt, finishLayout, layoutEditor, moveVisualCursor, resolveViewport, screenGeometry, truncateCells, type ViewportState } from './layout.js';
+import { editorIndexAt, finishLayout, layoutEditor, moveVisualCursor, resolveViewport, screenGeometry, truncateCells, type EditorCache, type ViewportState } from './layout.js';
 import { interfaceDraft, interfaceFields, interfaceFieldChange, interfaceFormRows, interfaceLines, interfaceListRows, interfaceMoreOptions, type InterfaceDraft, type InterfaceField } from './model-interfaces.js';
 import { ActivityIndicator, TerminalMotion, motionEnabled, useTween } from './motion.js';
 import { MouseInputTap } from './mouse-input.js';
@@ -32,10 +32,25 @@ import { browsePackageFolders, openPackageFolder, packageLines, packagePreview, 
 import { useTerminalSize } from './terminal-size.js';
 import { archivedStructure, archivedToolName, evidenceTitle, searchText, toolCard } from './tool-details.js';
 import { MouseRegion, MouseRegions, useTerminalMouse } from './use-mouse.js';
-import { appendMessage, lines, messageLines, number, oneLine, timeline, toolSummary, type DisplayLine, type SessionAction } from './view.js';
+import type { MarkdownCache } from './markdown.js';
+import { appendMessage, lines, messageLines, number, oneLine, timeline, toolSummary, type DisplayLine, type SessionAction, type TimelineCache } from './view.js';
 import { openWindowTitle } from './window-title.js';
 import { Welcome } from './welcome.js';
+import { useQuestions } from './questions.js';
+import { useAddons } from './addons.js';
 import { useApproval } from './approval.js';
+
+const MemoSidebar = React.memo(Sidebar);
+const MemoHeader = React.memo(TerminalHeader);
+const MemoFooter = React.memo(TerminalFooter);
+const MemoRows = React.memo(ViewRows);
+const MemoComposer = React.memo(Composer);
+
+function useHandler<Args extends unknown[]>(handler: (...args: Args) => void) {
+  const latest = useRef(handler);
+  useLayoutEffect(() => { latest.current = handler; });
+  return useCallback((...args: Args) => latest.current(...args), []);
+}
 
 const emptyEditor: EditorState = { text: '', cursor: 0 };
 const pageSize = 150;
@@ -92,8 +107,8 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   const inputFocused = !listFocused || commandEditor !== null;
 
   useEffect(() => {
-    setMenuIndex(0);
-    setDismissedInput(previous => previous === input ? previous : null);
+    if (menuIndex !== 0) setMenuIndex(0);
+    if (dismissedInput && dismissedInput !== input) setDismissedInput(null);
   }, [input]);
   useEffect(() => () => { extensionOperation.current?.abort(); }, []);
   useEffect(() => {
@@ -135,7 +150,7 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
     timer.unref?.();
     return () => clearInterval(timer);
   }, [jobsTicking]);
-  const lastMetric = metrics.findLast(metric => metric.purpose !== 'title');
+  const lastMetric = useMemo(() => metrics.findLast(metric => metric.purpose !== 'title'), [metrics]);
   const budgetStatus = useMemo(() => presentContextBudget(controller.config, session.frame, lastMetric),
     [controller.config, controller.dataRevision, session.frame, lastMetric]);
   const nativeCursor = Boolean((stdout as NodeJS.WriteStream).isTTY);
@@ -211,12 +226,24 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   const shownInChat = followChat && recent?.kind === 'provider_error' && (recent.data as { message: string }).message === controller.lastError;
   const noticeText = notice || (!shownInChat && controller.lastError) || (session.archived ? tr('会话已归档，/restore 恢复') : '');
   const busy = Boolean(controller.activeId);
-  const geometryFor = (columns?: number) => screenGeometry(size, Boolean(noticeText), busy, config.uiMaxWidth, columns, config);
-  const automatic = geometryFor();
+  const available = screenGeometry(size,Boolean(noticeText),busy,config.uiMaxWidth,undefined,config);
+  const addons = useAddons(controller,available.width,available.height,setNotice,(text,shortcut) => {
+    if ((shortcut || commandEditor) && editor.text) return false;
+    openPanel('chat');
+    setEditor({text, cursor:text.length});
+    setNotice(locale() === 'zh' ? '插件草稿 · 请审核后按 Enter 发送' : 'Addon draft · Review before pressing Enter to send');
+    return true;
+  });
+  const headerSpace = addons.space('header');
+  const mainSpace = preferencesOpen ? addons.space('settings') : addons.space('chat') + addons.space('composer') + addons.space('statusBar');
+  const hasNotice = Boolean(noticeText);
+  const geometryFor = useCallback((columns?: number) => screenGeometry({columns:size.columns,rows:size.rows-headerSpace-mainSpace},
+    hasNotice, busy, config.uiMaxWidth, columns, config), [size.columns, size.rows, headerSpace, mainSpace, hasNotice, busy, config]);
+  const automatic = useMemo(() => geometryFor(), [geometryFor]);
   const canDock = automatic.sidebarWidth > 0;
   const sidebarTarget = sidebarHidden ? 0 : automatic.sidebarWidth;
   const sidebarWidth = Math.round(automatic.sidebarWidth * useTween(Number(!sidebarHidden), animated && canDock, 200));
-  const targetGeometry = sidebarTarget === automatic.sidebarWidth ? automatic : geometryFor(0);
+  const targetGeometry = useMemo(() => sidebarTarget === automatic.sidebarWidth ? automatic : geometryFor(0), [sidebarTarget, automatic, geometryFor]);
   const geometry = sidebarWidth === sidebarTarget ? targetGeometry : geometryFor(sidebarWidth);
   const canDrawSidebar = !canDock && geometry.width >= 12 && geometry.height - geometry.headerRows >= 3;
   const drawer = canDrawSidebar && drawerOpen;
@@ -234,14 +261,17 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   const bodyWidth = paneWidth - 2 * paneInset;
   const innerWidth = bodyWidth - Number(scrollRail);
   const transcriptWidth = targetPaneWidth - 2 * targetPaneInset - Number(targetPaneWidth >= 24);
-  const editorText = terminalText(input.text);
-  const editorCursor = Math.min(editorText.length, input.text === editorText ? input.cursor : terminalText(input.text.slice(0, input.cursor)).length);
-  const editorLayout = layoutEditor(editorText, editorCursor, geometry.editorColumns, geometry.maxEditorRows);
-  const skillMention = followChat && inputFocused && !commandEditor && !input.text.startsWith('/') ? skillMentionAt(input) : null;
+  const editorCache = useMemo<EditorCache>(() => ({}), [session.id]);
+  const editorText = useMemo(() => terminalText(input.text), [input.text]);
+  const editorLayout = useMemo(() => {
+    const cursor = input.text === editorText ? input.cursor : terminalText(input.text.slice(0, input.cursor)).length;
+    return layoutEditor(editorText, cursor, geometry.editorColumns, geometry.maxEditorRows, editorCache);
+  }, [input, editorText, geometry.editorColumns, geometry.maxEditorRows, editorCache]);
+  const skillMention = extensions?.addons.enabled('skills') && followChat && inputFocused && !commandEditor && !input.text.startsWith('/') ? skillMentionAt(input) : null;
   const menu = dismissedInput === input || !inputFocused || preferencesOpen ? [] : skillMention
     ? (extensions?.skills.list() ?? []).filter(skill => skill.enabled && skill.name.startsWith(skillMention.prefix))
       .map(skill => ({ name: `$${skill.name}`, description: oneLine(skill.description) }))
-    : matchingCommands(input.text);
+    : matchingCommands(input.text,addons.commands);
   const activeMenuIndex = Math.min(menuIndex, menu.length - 1);
   const selectedCompletion: CompletionItem | undefined = menu[activeMenuIndex];
   const planItems = session.state.plan.filter(item => item.status !== 'cancelled');
@@ -257,9 +287,11 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   }), [conversationEvents, compact]);
   const hasHeading = !followChat || session.title !== '新会话' || Boolean(planProgress) || hasDetails || expanded;
   const screenReader = process.env.INK_SCREEN_READER === 'true';
-  const viewGeometry = preferencesOpen ? { ...geometry, statusRows: 0, statusDividerRows: 0, noticeRows: 0, composerBorder: 0, composerControls: 0, composerGap: 0 } : geometry;
-  const layout = finishLayout(viewGeometry, preferencesOpen ? 0 : editorLayout.rows.length, menu.length,
-    hasHeading && !preferencesOpen, !sessionList && !followChat, followChat && compact && !screenReader);
+  const layout = useMemo(() => {
+    const viewGeometry = preferencesOpen ? { ...geometry, statusRows: 0, statusDividerRows: 0, noticeRows: 0, composerBorder: 0, composerControls: 0, composerGap: 0 } : geometry;
+    return finishLayout(viewGeometry, preferencesOpen ? 0 : editorLayout.rows.length, menu.length,
+      hasHeading && !preferencesOpen, !sessionList && !followChat, followChat && compact && !screenReader);
+  }, [preferencesOpen, geometry, editorLayout.rows.length, menu.length, hasHeading, sessionList, followChat, compact, screenReader]);
   const preferenceHeadingRows = Number(preferencesOpen && layout.viewportRows >= 2);
   const categoryRows = settingsOpen ? settingsNavigationRows(bodyWidth, layout.viewportRows - preferenceHeadingRows)
     : Number(extensionListOpen && layout.viewportRows >= 4);
@@ -281,15 +313,17 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   const assistantName = config.uiAssistantName;
   const userName = config.uiUserName;
   const proseWidth = config.uiProseWidth;
-  const transcript = useMemo(() => followChat ? timeline(conversationEvents, transcriptWidth, expanded, roomyMessages, assistantName, userName, compact, proseWidth) : [],
-    [conversationEvents, transcriptWidth, expanded, followChat, roomyMessages, assistantName, userName, compact, proseWidth, config.language]);
+  const timelineCache = useMemo<TimelineCache>(() => new Map(), [session.id]);
+  const transcript = useMemo(() => followChat ? timeline(conversationEvents, transcriptWidth, expanded, roomyMessages, assistantName, userName, compact, proseWidth, timelineCache) : [],
+    [conversationEvents, transcriptWidth, expanded, followChat, roomyMessages, assistantName, userName, compact, proseWidth, config.language, timelineCache]);
   const live = controller.liveText.get(session.id);
   const liveStartedAt = live ? controller.progress.get(session.id)?.startedAt : undefined;
+  const streamCache = useMemo<MarkdownCache>(() => [], [session.id, liveStartedAt, Boolean(live)]);
   const streaming = useMemo(() => {
     if (!live || !followChat) return [];
     return messageLines(live, transcriptWidth, 'assistant', `stream:${session.id}`, { timestamp: liveStartedAt, assistantName,
-      streaming: true, roomy: roomyMessages, compact, proseWidth });
-  }, [live, liveStartedAt, assistantName, transcriptWidth, session.id, followChat, roomyMessages, compact, proseWidth, config.language]);
+      streaming: true, streamCache, roomy: roomyMessages, compact, proseWidth });
+  }, [live, liveStartedAt, streamCache, assistantName, transcriptWidth, session.id, followChat, roomyMessages, compact, proseWidth, config.language]);
   const tailVersion = `${conversationEvents.findLast(event => event.kind === 'turn_item')?.id ?? 0}:${live?.length ?? 0}`;
 
   const outputRevision = job?.finishedAt === null && !jobLog ? background.outputRevision : 0;
@@ -313,7 +347,8 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
     }
     if (panel === 'settings') return settingsLines(config, settingItems, interfaceName, viewWidth, selection, scopeLabels()[controller.store.scope]);
     if (panel === 'interfaces') return interfaceLines(modelRows, viewWidth, selection);
-    if (panel !== 'chat') return panelLines(panel, data, transcriptWidth, layout.contentRows, selection, budgetStatus);
+    if (panel !== 'chat') return panelLines(panel, data, transcriptWidth, layout.contentRows, selection, budgetStatus, addons.commands);
+    if (!streaming.length && !queued.length) return transcript;
     const result = [...transcript];
     appendMessage(result, streaming, transcriptWidth, roomyMessages);
     for (const message of queued) {
@@ -323,14 +358,14 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
     return result;
   }, [detail, panel, data, transcriptWidth, layout.contentRows, selection, budgetStatus, config, settingItems, interfaceName, modelRows, viewWidth, transcript, streaming, queued, roomyMessages,
     job, jobs, clock, background, outputRevision, log, jobLog, jobSelection, extensionsOpen, extensionView, extensions, extensionDraft, extensionRows,
-    packageFormat, viewedPackage, compact]);
+    packageFormat, viewedPackage, compact, addons.commands]);
 
   const detailKey = detail?.kind === 'text' ? detail.title : jobDetail?.id ?? (settingsOpen ? settingCategory
     : extensionView ? `${extensionView.kind}:${extensionView.scope}:${viewedPackage ? `package:${viewedPackage.name}` : extensionDraft ? extensionDraft.original ?? 'new' : 'list'}`
       : modelDraft ? modelDraft.id ?? 'new' : '');
   const viewportKey = `${preferencesOpen ? 'workspace' : session.id}:${panel}:${detailKey}:${jobLog?.stream ?? ''}:${jobLog?.offset ?? ''}`;
   const fitted = resolveViewport(content, viewRows, offset, followChat, viewportKey, viewWidth, viewport.current);
-  const visible = content.slice(fitted.start, fitted.end);
+  const visible = useMemo(() => content.slice(fitted.start, fitted.end), [content, fitted.start, fitted.end]);
   const maximum = Math.max(0, content.length - viewRows);
   const unread = followChat && fitted.offset > 0 && pausedTail.current !== tailVersion;
   const selectable = panel === 'sessions' ? sessions : panel === 'changes' ? changes : panel === 'running' ? jobs : [];
@@ -490,12 +525,13 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   }
 
   async function submit(text: string): Promise<void> {
-    const [command, ...parts] = text.trim().split(/\s+/);
-    const argument = parts.join(' ');
     setNotice('');
     controller.lastError = null;
-    if (!text.startsWith('/')) { controller.submit(text); pickPanel('chat'); }
-    else if (command === '/stats') show(tr('会话效率统计'), width => efficiencyLines(data, width));
+    if (!text.startsWith('/')) { controller.submit(text); pickPanel('chat'); return; }
+    if (addons.submit(text)) return;
+    const [command, ...parts] = text.trim().split(/\s+/);
+    const argument = parts.join(' ');
+    if (command === '/stats') show(tr('会话效率统计'), width => efficiencyLines(data, width));
     else if (command === '/help') pickPanel('help');
     else if (command === '/scope') {
       if (argument) switchScope(parseScope(argument));
@@ -594,17 +630,17 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
       updateInput(next);
       return;
     }
-    const text = item.name + (item.arguments ? ' ' : '');
+    const text = item.insertText ?? item.name + (item.arguments || item.completions?.length ? ' ' : '');
     updateInput({ text, cursor: text.length });
   }
 
   function choose(item: CompletionItem): void {
-    if (skillMention || item.arguments) complete(item);
+    if (skillMention || item.arguments || item.insertText) complete(item);
     else dispatch(item.name);
   }
 
   function send(): void {
-    if (selectedCompletion && (input.text !== selectedCompletion.name || skillMention
+    if (selectedCompletion && !selectedCompletion.insertText && (input.text !== selectedCompletion.name || skillMention
       || selectedCompletion.arguments && !selectedCompletion.arguments.startsWith('['))) choose(selectedCompletion);
     else dispatch(input.text);
   }
@@ -1083,8 +1119,12 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   }
 
   const approval = useApproval(controller.approvals, layout.mainWidth, layout.height - layout.headerRows);
+  const questions = useQuestions(controller.questions,layout.mainWidth,layout.height-layout.headerRows);
+  const modalOpen = approval.open || questions.open || addons.visible || !!deleteTarget || !!settingEdit;
   usePaste(text => {
     if (deleteTarget || approval.open) return;
+    if (questions.open) { questions.input(text,{}); return; }
+    if (addons.visible || addons.pending || addons.layoutFocus) { addons.input(text,{}); return; }
     if (settingEdit?.kind === 'text') { editSetting(text, {}); return; }
     if (preferencesOpen) return;
     setDrawerOpen(false);
@@ -1094,8 +1134,10 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   });
   useInput((text, key) => {
     if (key.eventType === 'release') return;
-    if (key.ctrl && text === 'c') { if (busy) controller.interrupt(); else exit(); return; }
+    if (key.ctrl && text === 'c') { if (busy) controller.interrupt(); else if (addons.pending) addons.input(text,key); else exit(); return; }
     if (approval.open) { approval.input(text, key); return; }
+    if (questions.open) { questions.input(text,key); return; }
+    if (!settingEdit && !deleteTarget && addons.input(text,key)) return;
     if (deleteTarget) {
       if (key.escape) setDeleteTarget(null);
       else if (key.return && key.eventType !== 'repeat') confirmDelete();
@@ -1214,7 +1256,7 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
       return;
     }
     if (key.upArrow || key.downArrow) {
-      updateInput(previous => ({ ...previous, cursor: moveVisualCursor(previous.text, previous.cursor, geometry.editorColumns, key.upArrow ? -1 : 1) }));
+      updateInput(previous => ({ ...previous, cursor: moveVisualCursor(previous.text, previous.cursor, geometry.editorColumns, key.upArrow ? -1 : 1, editorCache) }));
       return;
     }
     const pasted = text.length > 1 && /[\r\n]/.test(text);
@@ -1230,6 +1272,8 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   const menuOffset = commandEditor === null ? 0 : layout.composerWidth - menuWidth;
   const regions = useTerminalMouse(event => {
     if (approval.open) { approval.move(event.direction * config.uiScrollLines); return; }
+    if (questions.open) { questions.move(event.direction*config.uiScrollLines); return; }
+    if (addons.visible || addons.layoutFocus) { addons.wheel(event.direction*config.uiScrollLines); return; }
     if (settingEdit?.kind === 'choice') { moveChoice(event.direction); return; }
     if (drawerVisible || deleteTarget || settingEdit) return;
     if (event.x < mainX || event.x >= mainX + layout.mainWidth) return;
@@ -1241,7 +1285,7 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
       scrollBy(event.direction * controller.config.uiScrollLines * (event.ctrl ? 3 : 1));
     }
   }, controller.config.uiMouse);
-  const backgroundRegions = deleteTarget || settingEdit || approval.open ? null : regions;
+  const backgroundRegions = modalOpen ? null : regions;
   const preferenceDialogOpen = Boolean(settingEdit || deleteTarget && deleteTarget.kind !== 'session');
 
   const interfaceTitle = interfacesOpen && modelDraft ? modelDraft.id ? tr('编辑接口 · {0}', oneLine(modelDraft.name)) : tr('新增模型接口') : '';
@@ -1269,7 +1313,9 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   const inputPosition = editorLayout.totalRows > editorLayout.rows.length
     ? tr('{0}/{1} 行', editorLayout.firstRow + editorLayout.cursorRow + 1, editorLayout.totalRows) : '';
   const permissionLabel = { standard: tr('标准审批'), readonly: tr('只读'), 'full-access': tr('完全访问') }[config.permissionMode];
-  const footer = [layout.composerControls ? '' : inputPosition, permissionLabel, layout.width >= 34 ? scopeLabels()[controller.store.scope] : '', oneLine(config.model)].filter(Boolean);
+  const footer = useMemo(() => [layout.composerControls ? '' : inputPosition, permissionLabel,
+    layout.width >= 34 ? scopeLabels()[controller.store.scope] : '', oneLine(config.model)].filter(Boolean),
+    [layout.composerControls, inputPosition, permissionLabel, layout.width, controller.store.scope, config.model, config.language]);
   const preferenceBack = interfacesOpen ? backFromInterfaces : extensionsOpen ? backFromExtensions : () => openPanel('chat');
   const settingsBackWidth = modelDraft && toolbarRows || preferenceHeadingRows && bodyWidth >= 21 ? 0 : bodyWidth >= 6 ? 6 : 0;
   const preferenceHelp = settingsOpen ? tr('←→ 分类   ↑↓ 选择   Enter 修改') : extensionsOpen
@@ -1277,31 +1323,54 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
       : extensionDraft ? tr('Tab 移动   Enter 编辑   Esc 返回') : tr('←→ 范围   ↑↓ 选择   Enter 打开   N 新建')
     : modelDraft ? tr('Tab 移动   Enter 确认   Esc 取消')
     : tr('↑↓ 选择   Enter 使用   E 编辑   N 新增');
-  const sidebarHeight = layout.height - layout.headerRows;
+  const sidebarHeight = layout.height - layout.headerRows + mainSpace;
   const aboveComposer = sidebarHeight - layout.composerRows - layout.footerRows;
   const drawerHeight = aboveComposer >= 9 ? aboveComposer : sidebarHeight;
   const usage = efficiency.inputTokens === null ? '—' : `${efficiency.usageComplete ? '' : '≥'}${number(efficiency.inputTokens + (efficiency.outputTokens ?? 0))}`;
+  const themeKey = locale() + ':' + addons.themeRevision;
+  const onPanel = useHandler(openPanel);
+  const onNew = useHandler(() => navigate('/new'));
+  const onSession = useHandler((id:string) => sessionAction('open',id));
+  const onDelete = useHandler((id:string) => sessionAction('delete',id));
+  const onItem = useHandler(openItem);
+  const onSessionAction = useHandler(sessionAction);
+  const onScrollTo = useHandler(scrollTo);
+  const onSidebar = useHandler(toggleSidebar);
+  const onUsage = useHandler(() => openPanel('metrics'));
+  const onContext = useHandler(() => navigate('/context'));
+  const onCommands = useHandler(toggleCommands);
+  const onSubmit = useHandler(send);
+  const onLocate = useHandler((row:number, column:number) => {
+    setListFocused(false);
+    setHistoryIndex(-1);
+    const target = editorLayout.rows[row];
+    if (target) updateInput(previous => ({ ...previous,
+      cursor: previous.text === editorText ? editorIndexAt(target, column) : previous.text.length }));
+  });
   const sidebar = (width: number, shown: number, docked: boolean) => {
     const height = docked ? sidebarHeight : drawerHeight;
     return <Box width={shown} height={height} flexShrink={0} marginRight={docked ? 2 : 0}
       position={docked ? 'relative' : 'absolute'} top={0} left={0} overflow="hidden">
-      <Box position="absolute" left={shown - width} top={0}>
+      <Box position="absolute" left={shown - width} top={0} flexDirection="column">
         <MouseRegions.Provider value={shown === width ? backgroundRegions : null}>
-          <Sidebar width={width} height={height} overlay={!docked} panel={panel} sessionId={session.id}
+          {addons.region('sidebar',width)}
+          <MemoSidebar key={themeKey} width={width} height={Math.max(1,height-addons.space('sidebar'))} overlay={!docked} panel={panel} sessionId={session.id}
             sessions={sessions} plan={planCount} changes={changes.length} jobs={background.count}
-            onPanel={openPanel} onNew={() => navigate('/new')} onSession={id => sessionAction('open', id)}
-            onDelete={id => sessionAction('delete', id)} />
+            onPanel={onPanel} onNew={onNew} onSession={onSession} onDelete={onDelete} />
         </MouseRegions.Provider>
       </Box>
     </Box>;
   };
 
-  const view = <ViewRows key={viewportKey} visible={visible} rows={preferencesOpen ? Math.min(viewRows, content.length) : viewRows}
+  const view = <MemoRows key={themeKey + viewportKey} visible={visible} rows={preferencesOpen ? Math.min(viewRows, content.length) : viewRows}
     width={preferencesOpen ? viewWidth : innerWidth} rail={scrollRail} total={content.length} start={fitted.start} animated={animated} appear={!followChat}
     highlightItems={preferencesOpen} contrast={drawerVisible ? 1 - 0.62 * drawerWidth / drawerColumns : 1}
-    onItem={openItem} onSessionAction={sessionAction} onScrollTo={scrollTo} />;
-  const main = <Box width={layout.mainWidth} height={sidebarHeight} flexDirection="column" flexShrink={0} overflow="hidden">
-    <Box height={layout.viewportRows} width={paneWidth} alignSelf={followChat ? 'flex-start' : 'center'} marginLeft={followChat ? composerOffset : 0}
+    onItem={onItem} onSessionAction={onSessionAction} onScrollTo={onScrollTo} />;
+  const header = <MemoHeader key={themeKey} layout={layout} workspace={oneLine(controller.store.root)} budget={budgetStatus}
+          usage={usage} usageOpen={panel === 'metrics' && !detail} onUsage={onUsage}
+          sidebarOpen={Boolean(sidebarTarget || drawer)} onSidebar={canDock || canDrawSidebar ? onSidebar : undefined}
+          onContext={onContext} />;
+  const chatPane = <Box height={layout.viewportRows} width={paneWidth} alignSelf={followChat ? 'flex-start' : 'center'} marginLeft={followChat ? composerOffset : 0}
       borderStyle={layout.chatBorder ? 'round' : undefined} borderColor={terminalColors.outline}
       paddingX={paneInset - layout.chatBorder} flexDirection="column" flexShrink={0} overflow="hidden">
       {preferencesOpen ? <>
@@ -1329,7 +1398,15 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
         {followChat && !content.length && !session.instructions.length && !busy && !menuItems.length && !canResume
           ? <Welcome width={bodyWidth} rows={viewRows} onCommand={navigate} /> : view}
       </>}
-    </Box>
+    </Box>;
+  const composer = <MemoComposer key={'composer:' + themeKey} editor={editorLayout} layout={layout} native={nativeCursor} animated={animated} focused={inputFocused && !drawerVisible && !deleteTarget && !modalOpen && !addons.layoutFocus}
+        empty={!input.text} canSubmit={Boolean(input.text.trim())} busy={busy && !input.text.startsWith('/')}
+        hint={inputPosition || tr('Alt+Enter 换行')} commandOpen={commandOpen} onCommands={onCommands} onSubmit={onSubmit} onLocate={onLocate} />;
+  const statusBar = <MemoFooter key={'footer:' + themeKey} layout={layout} panel={panel} metadata={footer} shortcut={tr('Ctrl+B 侧栏')} jobs={background.count}
+        commandOpen={commandOpen} onPanel={onPanel} onCommands={onCommands} onNew={onNew} />;
+  const main = <Box width={layout.mainWidth} height={sidebarHeight} flexDirection="column" flexShrink={0} overflow="hidden">
+    {addons.region(preferencesOpen ? 'settings' : 'chat', layout.mainWidth)}
+    {chatPane}
     {preferencesOpen ? layout.footerRows > 0 && <Box width={paneWidth} height={1} alignSelf="center" paddingX={layout.inset} flexShrink={0} justifyContent="space-between" overflow="hidden">
       <Text color={notice.startsWith(tr('错误')) ? palette.error : notice ? palette.accent : palette.muted} wrap="truncate-end">
         {truncateCells(notice || preferenceHelp, bodyWidth - settingsBackWidth)}
@@ -1356,28 +1433,23 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
           border={layout.menuBorder} hint={layout.menuHintRows ? skillMention ? tr('↑↓ 选择   Tab / Enter 补全') : selectedCompletion?.arguments ?? tr('↑↓ 选择   Tab 补全') : null}
           onChoose={choose} />
       </Box>}
-      <Composer editor={editorLayout} layout={layout} native={nativeCursor} animated={animated} focused={inputFocused && !drawerVisible && !deleteTarget && !approval.open}
-        empty={!input.text} canSubmit={Boolean(input.text.trim())} busy={busy && !input.text.startsWith('/')}
-        hint={inputPosition || tr('Alt+Enter 换行')} commandOpen={commandOpen} onCommands={toggleCommands} onSubmit={send} onLocate={(row, column) => {
-          setListFocused(false);
-          setHistoryIndex(-1);
-          const target = editorLayout.rows[row];
-          if (target) updateInput(previous => ({ ...previous,
-            cursor: previous.text === editorText ? editorIndexAt(target, column) : previous.text.length }));
-        }} />
-      <TerminalFooter layout={layout} panel={panel} metadata={footer} shortcut={tr('Ctrl+B 侧栏')} jobs={background.count}
-        commandOpen={commandOpen} onPanel={openPanel} onCommands={toggleCommands} onNew={() => navigate('/new')} />
+      {addons.region('composer',layout.composerWidth)}
+      {composer}
+      {addons.region('statusBar',layout.composerWidth)}
+      {statusBar}
     </Box>}
   </Box>;
 
+  const custom = followChat && !modalOpen && !drawerVisible && !menuItems.length && !addons.pending && addons.custom;
+
   return <MouseRegions.Provider value={backgroundRegions}>
     <TerminalMotion.Provider value={animated}>
-      <Box flexDirection="column" width={layout.columns} height={layout.height} paddingLeft={layout.x} paddingRight={layout.columns - layout.width - layout.x}
+      <Box flexDirection="column" width={layout.columns} height={available.height} paddingLeft={layout.x} paddingRight={layout.columns - layout.width - layout.x}
         overflow="hidden">
-        <TerminalHeader layout={layout} workspace={oneLine(controller.store.root)} budget={budgetStatus}
-          usage={usage} usageOpen={panel === 'metrics' && !detail} onUsage={() => openPanel('metrics')}
-          sidebarOpen={Boolean(sidebarTarget || drawer)} onSidebar={canDock || canDrawSidebar ? toggleSidebar : undefined}
-          onContext={() => navigate('/context')} />
+        {custom ? custom({header,sidebar:layout.sidebarWidth > 0 ? sidebar(automatic.sidebarWidth, layout.sidebarWidth,true) : null,
+          main, chat:chatPane, composer, statusBar}) : <>
+        {addons.region('header',layout.width)}
+        {header}
         <Box width={layout.width} height={sidebarHeight} flexShrink={0} overflow="hidden">
           {layout.sidebarWidth > 0 && sidebar(automatic.sidebarWidth, layout.sidebarWidth, true)}
           {!preferenceDialogOpen && <MouseRegions.Provider value={drawerVisible ? null : backgroundRegions}>{main}</MouseRegions.Provider>}
@@ -1408,12 +1480,21 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
                 onLocate={cursor => setSettingEdit(previous => previous?.kind === 'text' ? { ...previous, value: { ...previous.value, cursor } } : previous)} />}
             </Box>
           </MouseRegions.Provider>}
+          {!approval.open && questions.open && <MouseRegions.Provider value={regions}>
+            <Box position="absolute" top={0} left={layout.width - layout.mainWidth} width={layout.mainWidth} height={sidebarHeight} overflow="hidden">
+              {questions.dialog}
+            </Box>
+          </MouseRegions.Provider>}
           {approval.open && <MouseRegions.Provider value={regions}>
             <Box position="absolute" top={0} left={layout.width - layout.mainWidth} width={layout.mainWidth} height={sidebarHeight} overflow="hidden">
               {approval.dialog}
             </Box>
           </MouseRegions.Provider>}
         </Box>
+        </>}
+        {addons.visible && !approval.open && !questions.open && <MouseRegions.Provider value={regions}>
+          <Box position="absolute" left={layout.x} top={0} width={layout.width} height={available.height} overflow="hidden">{addons.dialog}</Box>
+        </MouseRegions.Provider>}
       </Box>
     </TerminalMotion.Provider>
   </MouseRegions.Provider>;

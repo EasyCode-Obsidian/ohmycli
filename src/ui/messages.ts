@@ -6,7 +6,7 @@ import type { TurnSpeed, Usage } from '../types.js';
 import { speedLabel } from './speed.js';
 import { blank, frameRows, lines, number, oneLine, piece, rowSpans, styled, type DisplayLine, type Tone } from './display.js';
 import { truncateCells } from './layout.js';
-import { markdownLines } from './markdown.js';
+import { markdownLines, type MarkdownCache } from './markdown.js';
 
 const minimumMessageCardWidth = 8;
 
@@ -22,6 +22,7 @@ export type MessageDetails = {
   usage?: Usage | undefined;
   pending?: boolean;
   streaming?: boolean;
+  streamCache?: MarkdownCache;
   roomy?: boolean;
   compact?: boolean;
   expanded?: boolean;
@@ -160,7 +161,7 @@ export function messageLines(text: string, width: number, role: 'user' | 'assist
 
   // Reserve the assistant cursor cell during streaming and after completion.
   const bodyWidth = Math.max(1, inner - Number(assistant));
-  const body = markdownLines(text, bodyWidth, key, { tolerantLabels: assistant, proseWidth: details.proseWidth ?? 120 });
+  const body = markdownLines(text, bodyWidth, key, { tolerantLabels: assistant, proseWidth: details.proseWidth ?? 120, cache: details.streamCache });
   if (!body.length && !details.tools?.length) body.push(blank);
   if (assistant && details.streaming && inner > 1 && body.length) {
     const last = body.at(-1)!;

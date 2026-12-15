@@ -29,7 +29,16 @@ try {
     $workspace = [IO.Directory]::CreateDirectory((Join-Path $scratch 'workspace with spaces')).FullName
     $env:OHMYCLI_HOME = Join-Path $scratch 'test-home'
     if ((& $launcher -C $workspace --lang en --help | Out-String) -notmatch 'ohmycli setup') { throw 'Offline CLI help check failed.' }
-    Write-Output "Verified $Target archives and offline installation of ohmycli $version."
+    & $launcher -C $workspace addon create smoke full ts | Out-Null
+    $built = & $launcher -C $workspace addon build smoke | Out-String | ConvertFrom-Json
+    $checked = & $launcher -C $workspace addon validate smoke | Out-String | ConvertFrom-Json
+    if ($checked.digest -ne $built.digest -or $checked.tools[0].name -ne 'smoke_greet') { throw 'SDK build or validation failed.' }
+    $installed = & $launcher -C $workspace addon install smoke | Out-String | ConvertFrom-Json
+    if ($installed.enabled -or $installed.digest -ne $built.digest) { throw 'Unexpected addon trust state.' }
+    & $launcher -C $workspace addon trust local.smoke $built.digest | Out-Null
+    $tools = & $launcher -C $workspace tools | Out-String | ConvertFrom-Json
+    if ($tools.name -notcontains 'smoke_greet' -or $tools.name -notcontains 'askUserQuestion') { throw 'Addon registry failed.' }
+    Write-Output "Verified $Target archives, offline installation and addon SDKs for ohmycli $version."
 } finally {
     Pop-Location
     $resolved = (Resolve-Path -LiteralPath $scratch).Path

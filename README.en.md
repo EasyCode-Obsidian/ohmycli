@@ -89,6 +89,16 @@ For code, ohmycli can follow function definitions, imports, call sites, and rela
 
 Polishing an email doesn't require a description of every development tool. ohmycli keeps the tool list short for chat and document reading. When you ask it to edit files, run commands, or test a change, it makes the relevant tools available subject to your permissions.
 
+### Let the model ask questions and make the terminal your own
+
+For a survey brief, `askUserQuestion` can collect the audience, channels and tone in one round. Select, type, skip or cancel. An answer never approves a tool action. Open `/addons` to manage tools and layouts, and press `Ctrl+L` to switch back to the default shell.
+
+Register tools with `@ohmycli/sdk` and build forms, charts or an entire terminal layout with `@ohmycli/ui`. Addon tools are discovered on demand by default. Charts stay local; only the model payload and artifact references enter the conversation.
+
+Use `defineCommand` to add slash commands with aliases, argument validation and Tab completion. The briefing addon’s `/ol Annual review` prepares an editable outline request without calling a model until you send it. Try `/help ol` for usage.
+
+[Addon guide](docs/addons.en.md) · [Briefing desk example](examples/briefing/src/index.tsx) · Try it from a source build without separately installing either SDK. Only trust reviewed code: Node child processes are not security sandboxes.
+
 ### Turn a conversation into a repeatable workflow
 
 Suppose you combine updates from several teams into a report every Friday. Refine the format in the full-screen interface, save the writing guidelines in an instruction pack, and use `ohmycli exec` to run the task from a script:

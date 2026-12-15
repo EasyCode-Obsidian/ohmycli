@@ -551,13 +551,16 @@ export class ContextManager {
       this.append(session,{kind:'notice',text:guidance.join(' ')+'\n'+JSON.stringify(evidence)});
     }
   }
-  constructor(readonly store: Store, readonly workspace: Workspace, readonly tokens: TokenCounter, readonly config: Config) {
+  constructor(readonly store: Store, readonly workspace: Workspace, readonly tokens: TokenCounter, readonly config: Config,
+    private readonly addons?: { files: boolean; batchEdits: boolean; external: ReadonlyMap<string,unknown> }) {
     this.assembly = new AssemblyPlanner(workspace, config);
+    if (addons) this.setInstructionPacks('');
   }
   setTools(tools: ToolDefinition[]): void { this.tools = tools; }
   setInstructionPacks(text: string): void {
-    this.prompt = text ? buildPrompt('', text) : basePrompt;
     this.general = text ? buildPrompt('', text, 'general') : generalPrompt;
+    this.prompt = this.addons?.files === false ? this.general : text || this.addons?.batchEdits === false
+      ? buildPrompt('', text, 'workspace', this.addons?.batchEdits) : basePrompt;
   }
   currentBudget(session: Session): ContextBudget {
     return planContextBudget(this.config, { required: 0, evidence: 0 }, session.frame.budget);
@@ -578,7 +581,8 @@ export class ContextManager {
     if (total >= threshold || total + this.tokens.count(incoming) >= threshold) return Math.floor(total * 0.65);
   }
   private lightweight(session: Session): boolean {
-    return this.config.contextAssembly === 'hybrid' && this.config.lazyTools && isLightweight(session.frame.toolProfile, session.frame.toolNames);
+    const names = this.addons?.external.size ? session.frame.toolNames?.filter(name => !this.addons!.external.has(name)) : session.frame.toolNames;
+    return this.config.contextAssembly === 'hybrid' && this.config.lazyTools && isLightweight(session.frame.toolProfile, names);
   }
   system(session?: Session): string {
     const prompt = session && this.lightweight(session) ? this.general : this.prompt;

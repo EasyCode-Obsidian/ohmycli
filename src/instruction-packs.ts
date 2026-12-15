@@ -45,18 +45,31 @@ export class InstructionPacks extends DirectoryPackages {
     } finally { unlock(); }
   }
 
+  enabledPacks(): PackageEntry[] {
+    return this.list().filter(pack => pack.enabled).sort((first, second) => precedence(first) - precedence(second));
+  }
+
+  readEnabled(name: string): string {
+    const pack = this.enabledPacks().find(item => item.name === name);
+    if (!pack) throw new HarnessError('INSTRUCTION_PACK_NOT_FOUND', 'Unknown or disabled instruction pack: ' + name);
+    return this.contents(pack);
+  }
+
+  private contents(pack: PackageEntry): string {
+    try {
+      const { info, parts } = this.assemble(this.packageDirectory(pack.scope, pack.name));
+      if (info.name !== pack.name) throw new Error(tr('名称已变化，请在指令包管理中刷新。'));
+      return redactSecrets(parts.join('\n\n'));
+    } catch (error) {
+      const message = error instanceof z.ZodError ? error.issues[0]?.message : error instanceof Error ? error.message : String(error);
+      throw new HarnessError('INVALID_INSTRUCTION_PACK', tr('无法加载指令包「{0}」。{1}', pack.name, message ?? ''));
+    }
+  }
+
   compose(): string {
-    const ordered = this.list().filter(pack => pack.enabled).sort((a, b) => precedence(a) - precedence(b));
-    return ordered.flatMap(pack => {
-      try {
-        const directory = this.packageDirectory(pack.scope, pack.name);
-        const { info, parts } = this.assemble(directory);
-        if (info.name !== pack.name) throw new Error(tr('名称已变化，请在指令包管理中刷新。'));
-        return parts.length ? [`## ${pack.name} (${pack.bundled ? 'built-in' : pack.scope})\n${redactSecrets(parts.join('\n\n'))}`] : [];
-      } catch (error) {
-        const message = error instanceof z.ZodError ? error.issues[0]?.message : error instanceof Error ? error.message : String(error);
-        throw new HarnessError('INVALID_INSTRUCTION_PACK', tr('无法加载指令包「{0}」。{1}', pack.name, message ?? ''));
-      }
+    return this.enabledPacks().flatMap(pack => {
+      const text = this.contents(pack);
+      return text ? ['## ' + pack.name + ' (' + (pack.bundled ? 'built-in' : pack.scope) + ')\n' + text] : [];
     }).join('\n\n');
   }
 

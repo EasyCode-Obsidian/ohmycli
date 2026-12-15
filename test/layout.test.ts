@@ -3,6 +3,25 @@ import assert from 'node:assert/strict';
 import stringWidth from 'string-width';
 import { finishLayout, layoutEditor, moveVisualCursor, normalizeSize, resolveViewport, screenGeometry, truncateCells, type ViewportState } from '../src/ui/layout.js';
 import { prefixedLines } from '../src/ui/view.js';
+import { editInput } from '../src/ui/editor.js';
+
+test('incremental editor layout matches cold layout for edits, cursor jumps and resize', () => {
+  const cache = {};
+  let state = {text:'',cursor:0};
+  for (const addition of ['段落🙂\n'.repeat(100), '123456', 'e', '\u0301', '👨', '\u200d', '👩', '🇨','🇳','\n', 'abc']) {
+    state = editInput(state,addition,{});
+    assert.deepEqual(layoutEditor(state.text,state.cursor,7,6,cache),layoutEditor(state.text,state.cursor,7,6));
+  }
+  for (const columns of [7, 15, 4, 88]) {
+    for (const key of [{leftArrow:true},{backspace:true},{home:true},{delete:true},{end:true},{rightArrow:true}]) {
+      state = editInput(state,'',key);
+      assert.deepEqual(layoutEditor(state.text,state.cursor,columns,5,cache),layoutEditor(state.text,state.cursor,columns,5));
+      assert.equal(moveVisualCursor(state.text,state.cursor,columns,-1,cache),moveVisualCursor(state.text,state.cursor,columns,-1));
+    }
+  }
+  const shortened = state.text.slice(0,50);
+  assert.deepEqual(layoutEditor(shortened,3,88,5,cache),layoutEditor(shortened,3,88,5));
+});
 
 test('editor wrapping preserves graphemes and positions at soft wraps and empty lines', () => {
   const family = '👨‍👩‍👧';

@@ -5,7 +5,7 @@ import type { Risk } from './manager.js';
 import { WORKSPACE_WRITE_TOOLS } from '../prompts.js';
 
 const automatic = new Set(['file_read', 'path_stat', 'directory_list', 'file_search', 'memory_read', 'memory_search', 'memory_retire', 'memory_save',
-  'history_read', 'artifact_read', 'changes_list', 'change_read', 'git_status', 'git_diff', 'skill_list', 'skill_read', 'tools_enable', 'background_list',
+  'askUserQuestion', 'tools_discover', 'history_read', 'artifact_read', 'changes_list', 'change_read', 'git_status', 'git_diff', 'skill_list', 'skill_read', 'tools_enable', 'background_list',
   'background_status', 'task_update', 'context_release', 'context_checkpoint']);
 
 export function needsPermission(name: string): boolean { return !automatic.has(name); }

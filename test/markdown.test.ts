@@ -1,8 +1,48 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import stringWidth from 'string-width';
-import { markdownLines } from '../src/ui/markdown.js';
-import { messageLines } from '../src/ui/view.js';
+import { markdownLines, type MarkdownCache } from '../src/ui/markdown.js';
+import { messageLines, timeline, type TimelineCache } from '../src/ui/view.js';
+import { reply } from './helpers.js';
+import type { ConversationEvent } from '../src/store.js';
+
+test('streaming markdown reuses unchanged blocks while resolving references, tables, list items and fences', () => {
+  const cache: MarkdownCache = [];
+  const initial = '# Heading\n\n[link][ref]\n\n';
+  let input = initial;
+  const heading = markdownLines(initial, 52, 'live', {cache})[0];
+  for (const delta of ['| Name |', ' Score |\n|---|---|\n| Ada | 4 |', '\n\n- first\n', '- second\n\n',
+    '~~~ts\nconst count = 1;', '\n~~~\n\n', '[ref]: https://example.org\n']) {
+    input += delta;
+    const rendered = markdownLines(input, 52, 'live', {cache});
+    assert.deepEqual(rendered, markdownLines(input, 52, 'live'));
+    assert.equal(rendered[0], heading);
+  }
+  assert.deepEqual(markdownLines(input, 14, 'live', {cache}), markdownLines(input, 14, 'live'));
+  assert.deepEqual(markdownLines('new', 14, 'next', {cache}), markdownLines('new', 14, 'next'));
+  assert.equal(cache.length, 1);
+});
+
+test('timeline cache reuses immutable rows, refreshes late metrics and discards evicted messages', () => {
+  const cache: TimelineCache = new Map();
+  const createdAt = '2026-01-01T00:00:00.000Z';
+  const events: ConversationEvent[] = [{id:1, kind:'turn_item', createdAt, data:{kind:'user',text:'Question'}},
+    {id:2, kind:'turn_item', createdAt, data:{kind:'assistant',reply:reply('**Result**')}}];
+  const renderRows = (width:number, expanded:boolean) => {
+    const rows = timeline(structuredClone(events),width,expanded,true,'Bot','You',true,80,cache);
+    assert.deepEqual(rows,timeline(events,width,expanded,true,'Bot','You',true,80));
+    return rows;
+  };
+  const initial = renderRows(72,true);
+  events[1]!.runDurationMs = 1234;
+  const changed = renderRows(72,true);
+  assert.equal(initial[0],changed[0]);
+  assert.match(changed.map(row => row.text).join(' '),/1.2s/);
+  assert.notEqual(renderRows(36,false)[0],changed[0]);
+  events.shift(); renderRows(36,false);
+  assert.equal(cache.size,1);
+  assert.ok(cache.has('event:2'));
+});
 
 test('Markdown renders headings, emphasis, inline code, lists, links and quotes as styled text', () => {
   const source = '# 标题\n\n**加粗**、*强调*、~~删除~~ 与 `code()`。\n第二行\n\n- [x] 已完成\n- [ ] 待处理\n\n> 引用文字\n\n[文档](https://example.com/docs)';

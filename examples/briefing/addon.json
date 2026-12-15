@@ -1,0 +1,11 @@
+{
+  "id": "examples.briefing",
+  "name": "Briefing desk",
+  "version": "1.0.0",
+  "description": "A bilingual writing desk and a local survey summary tool",
+  "apiVersion": "1",
+  "source": "src/index.tsx",
+  "main": "./dist/index.js",
+  "permissions": ["ui", "ui.layout", "ui.theme", "interaction", "artifacts"],
+  "contributes": {}
+}

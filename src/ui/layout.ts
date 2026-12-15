@@ -5,6 +5,7 @@ import type { DisplayLine } from './display.js';
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 export interface TerminalSize { columns: number; rows: number }
 export interface EditorRow { text: string; start: number; end: number }
+export interface EditorCache { previous?: { text: string; limit: number; rows: EditorRow[] } }
 export interface EditorLayout {
   rows: EditorRow[]; totalRows: number; firstRow: number;
   cursorRow: number; cursorColumn: number; cursorOffset: number;
@@ -62,33 +63,57 @@ export function screenGeometry(size: TerminalSize, notice = false, active = fals
     inset, composerWidth, composerInset, composerBorder, composerControls, composerGap, editorPrefix, editorColumns, sendColumns, maxEditorRows };
 }
 
-/** Input wrapping is grapheme/cell based, not word wrapping with a fake cursor inserted. */
-export function layoutEditor(text: string, cursor: number, columns: number, maxRows: number): EditorLayout {
-  const limit = Math.max(1, columns - 1); // Reserve one cell for a caret at the end of a full line.
-  const all: EditorRow[] = [];
-  let row: EditorRow = { text: '', start: 0, end: 0 };
+function rowAt(rows: EditorRow[], offset: number): number {
+  let low = 0, high = rows.length;
+  while (low + 1 < high) {
+    const middle = (low + high) >>> 1;
+    if (rows[middle]!.start <= offset) low = middle;
+    else high = middle;
+  }
+  return low;
+}
+
+function wrapEditor(text: string, limit: number, cache?: EditorCache): EditorRow[] {
+  const previous = cache?.previous;
+  let start = 0;
+  let all: EditorRow[] = [];
+  if (previous && limit === previous.limit) {
+    if (previous.text === text) return previous.rows;
+    const length = Math.min(text.length, previous.text.length);
+    let common = 0;
+    while (common < length && text.charCodeAt(common) === previous.text.charCodeAt(common)) common++;
+    const restart = Math.max(0, rowAt(previous.rows, Math.max(0, common - 1)) - 1);
+    start = previous.rows[restart]!.start;
+    all = previous.rows.slice(0, restart);
+  }
+  let row: EditorRow = { text: '', start, end: start };
   let cells = 0;
-  for (const segment of graphemes.segment(text)) {
-    if (segment.segment === '\n') { all.push(row); row = { text: '', start: segment.index + 1, end: segment.index + 1 }; cells = 0; continue; }
+  for (const segment of graphemes.segment(text.slice(start))) {
+    const index = start + segment.index;
+    if (segment.segment === '\n') { all.push(row); row = { text: '', start: index + 1, end: index + 1 }; cells = 0; continue; }
     const width = stringWidth(segment.segment);
-    if (row.text && cells + width > limit) { all.push(row); row = { text: '', start: segment.index, end: segment.index }; cells = 0; }
-    row.text += segment.segment; row.end = segment.index + segment.segment.length; cells += width;
+    if (row.text && cells + width > limit) { all.push(row); row = { text: '', start: index, end: index }; cells = 0; }
+    row.text += segment.segment; row.end = index + segment.segment.length; cells += width;
   }
   all.push(row);
+  if (cache) cache.previous = {text, limit, rows: all};
+  return all;
+}
+
+export function layoutEditor(text: string, cursor: number, columns: number, maxRows: number, cache?: EditorCache): EditorLayout {
+  const all = wrapEditor(text, Math.max(1, columns - 1), cache);
   const bounded = Math.min(text.length, Math.max(0, cursor));
-  let cursorRow = 0;
-  for (let i = 0; i < all.length; i++) if (bounded >= all[i]!.start && bounded <= all[i]!.end) cursorRow = i;
+  const cursorRow = rowAt(all, bounded);
   const target = all[cursorRow]!;
-  let cursorOffset = 0;
-  for (const segment of graphemes.segment(target.text)) if (segment.index + segment.segment.length <= bounded - target.start) cursorOffset = segment.index + segment.segment.length;
+  const cursorOffset = bounded === target.end ? target.text.length : graphemes.segment(target.text).containing(bounded - target.start)?.index ?? 0;
   const count = Math.max(1, maxRows);
   const firstRow = Math.max(0, Math.min(cursorRow - count + 1, all.length - count));
   return { rows: all.slice(firstRow, firstRow + count), totalRows: all.length, firstRow,
     cursorRow: cursorRow - firstRow, cursorColumn: stringWidth(target.text.slice(0, cursorOffset)), cursorOffset };
 }
 
-export function moveVisualCursor(text: string, cursor: number, columns: number, direction: -1 | 1): number {
-  const layout = layoutEditor(text, cursor, columns, Number.MAX_SAFE_INTEGER);
+export function moveVisualCursor(text: string, cursor: number, columns: number, direction: -1 | 1, cache?: EditorCache): number {
+  const layout = layoutEditor(text, cursor, columns, Number.MAX_SAFE_INTEGER, cache);
   const target = layout.rows[layout.cursorRow + direction];
   if (!target) return cursor;
   let cells = 0; let offset = 0;

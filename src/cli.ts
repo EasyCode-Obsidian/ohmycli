@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline/promises';
 import { stdin, stdout, stderr } from 'node:process';
 import { adjustInputCeiling, apiEndpoint, configSchema, endpointVariable, loadConfig, providerDefaults, providerSchema, saveWorkspaceSettings, switchedProviderDefaults, workspaceSettings, type Config } from './config.js';
 import { permissionMode, savePermissions } from './permissions/policy.js';
+import { textQuestions, emptyAnswer } from './interaction.js';
 import { textApprover } from './permissions/approvals.js';
 import { ModelInterfaces, configuredApiKey, withModelInterface, type ModelSettings } from './model-interfaces.js';
 import { Store } from './store.js';
@@ -37,6 +38,8 @@ ${tr('用法：')}
   ohmycli jobs [job-id] [--session id]
   ohmycli inspect --session id
   ohmycli stats --session id
+  ohmycli addon list|commands|info|install|trust|enable|disable|set|update|remove|doctor
+  ohmycli addon create|dev|validate|build|pack
   ohmycli tools
   ohmycli doctor
   ohmycli prompt
@@ -96,7 +99,7 @@ async function main(): Promise<void> {
     stdout.write(help()); return;
   }
   if (!['setup', 'init', 'tui', 'resume', 'chat', 'run', 'continue', 'sessions', 'jobs', 'inspect', 'stats', 'tools', 'doctor', 'prompt', 'config', 'budget',
-    'archive', 'restore', 'export', 'scope'].includes(command)) throw new HarnessError('UNKNOWN_COMMAND', tr('未知命令：{0}。请使用 --help。', command));
+    'archive', 'restore', 'export', 'scope', 'addon'].includes(command)) throw new HarnessError('UNKNOWN_COMMAND', tr('未知命令：{0}。请使用 --help。', command));
   let sessionId = parsed.values.session;
   if (command === 'resume') {
     const id = parsed.positionals[1];
@@ -108,6 +111,11 @@ async function main(): Promise<void> {
   const paths = scopePaths(resolve(parsed.values.workspace ?? process.cwd()));
   const root = paths.workspace;
   const explicitScope = parsed.values.scope === undefined ? undefined : parseScope(parsed.values.scope);
+  if (command === 'addon') {
+    const { addonCLI } = await import('./addon-runtime/cli.js');
+    await addonCLI(paths, explicitScope ?? 'project', parsed.positionals.slice(1));
+    return;
+  }
   if (command === 'setup' && explicitScope === 'user') throw new HarnessError('INVALID_SCOPE', tr('setup 仅保存到当前工作区，使用 -C 指定目录。'));
   const overrides: Record<string, unknown> = {};
   if (parsed.values.lang) overrides.language = parsed.values.lang;
@@ -249,7 +257,7 @@ async function main(): Promise<void> {
       // Schema inspection does not create a model session.
       const session = Store.blankSession('schema-only');
       stdout.write(JSON.stringify(new ToolRegistry(store, new Workspace(root, store), session, new TokenCounter(config.encoding), config,
-        new BackgroundTasks(store), runtimeExtensions).definitions(), null, 2) + '\n');
+        new BackgroundTasks(store), runtimeExtensions, undefined, async () => emptyAnswer('unavailable')).definitions(), null, 2) + '\n');
       return;
     }
     if ((command === 'chat' || command === 'tui' || command === 'resume') && !stdin.isTTY) throw new HarnessError('TTY_REQUIRED', tr('交互式对话需要终端，脚本中请使用 ohmycli exec "任务"。'));
@@ -287,15 +295,17 @@ async function main(): Promise<void> {
       if (!outputOnly && command !== 'chat') stderr.write(`[background] ${job.id} ${job.status}${job.exitCode === null ? '' : ` (${job.exitCode})`}\n`);
     });
     let chatInput: ReturnType<typeof createInterface> | undefined;
-    const approve = stdin.isTTY && stderr.isTTY ? textApprover(async (prompt, signal) => {
+    const readPrompt = async (prompt:string, signal?:AbortSignal) => {
       const reader = chatInput ?? createInterface({ input: stdin, output: stderr });
       try { return await reader.question(prompt, signal ? { signal } : {}); }
       finally { if (!chatInput) reader.close(); }
-    }) : async () => {
+    };
+    const interactive = stdin.isTTY && stderr.isTTY;
+    const approve = interactive ? textApprover(readPrompt) : async () => {
       stderr.write(tr('\n[PERMISSION_DENIED] 当前没有交互终端，已拒绝需要审批的操作。请在终端中运行或使用 ohmycli setup 管理权限。\n'));
       return 'deny' as const;
     };
-    const harness = new Harness(store, config, provider, session, background, runtimeExtensions, approve);
+    const harness = new Harness(store, config, provider, session, background, runtimeExtensions, approve, interactive ? textQuestions(readPrompt) : undefined);
     stderr.write(tr('会话 {0}\n工作区 {1}\n存储 {2}\n接口 {3} · 模型 {4}\n', session.id, root, scopeLabels()[store.scope], config.provider, config.model));
     let active: AbortController | null = null;
     const interrupt = (): void => {
@@ -342,6 +352,8 @@ async function main(): Promise<void> {
         const title = store.sessions(true).find(session => session.id === job.sessionId)?.title || job.sessionId;
         return [...lines(job.label, width), ...backgroundDetailLines(job, background, title, width, Date.now(), Infinity)];
       };
+      const { resolveCommand, runCommand, commandHelp, isDraft } = await import('./addon-runtime/commands.js');
+      const addonCommands = config.permissionMode === 'readonly' ? [] : runtimeExtensions.addons.commands();
       const rl = chatInput = createInterface({ input: stdin, output: stdout });
       const windowTitle = openWindowTitle(root);
       rl.on('SIGINT', () => { if (active) interrupt(); else rl.close(); });
@@ -349,13 +361,31 @@ async function main(): Promise<void> {
       try {
         while (true) {
           windowTitle.update(session.title);
-          const input = (await rl.question('\nohmycli> ')).trim();
+          const raw = await rl.question('\nohmycli> ');
+          const input = raw.trim();
           if (!input) continue;
           if (input === '/exit') break;
           try {
             const width = stdout.columns || 80;
-            if (input === '/help') stdout.write(help());
-            else if (input === '/state') write(taskStateLines(session.state, width));
+            const request = resolveCommand(addonCommands, raw.trimStart());
+            if (request) {
+              if (request.help) { stdout.write(terminalText(commandHelp(request.command)) + '\n'); continue; }
+              active = new AbortController();
+              try {
+                const output = await runCommand(harness.tools, request, 'chat', active.signal);
+                if (isDraft(output)) stdout.write((locale() === 'zh' ? '草稿（未发送）：\n' : 'Draft (not sent):\n') + terminalText(output.text) + '\n');
+                else if (typeof output === 'string') stdout.write(terminalText(output) + '\n');
+                else if (output != null) {
+                  const { safeNode, addonLines } = await import('./ui/addon-lines.js');
+                  const node = safeNode(output);
+                  if (!node) throw new HarnessError('ADDON_INVALID', 'Invalid view');
+                  write(addonLines(node, width));
+                }
+              } finally { active = null; }
+            } else if (input === '/help') {
+              stdout.write(help());
+              for (const item of addonCommands) stdout.write('\n' + terminalText(commandHelp(item)) + '\n');
+            } else if (input === '/state') write(taskStateLines(session.state, width));
             else if (input === '/instructions') write(instructionLines(session.instructions, width));
             else if (input === '/scope') stdout.write(terminalText(`${scopeLabels()[store.scope]}  ${store.directory}\n`));
             else if (input === '/stats') {
@@ -373,7 +403,7 @@ async function main(): Promise<void> {
               write([...contextLines(snapshot, presentContextBudget(config, session.frame), undefined, width), blank, ...properties([
                 [tr('完整历史估算'), number(context.fullHistoryEstimate)], [tr('阶段内消息'), String(session.frame.items.length)],
               ], width, 'context:history')]);
-            } else if (input.startsWith('/checkpoint')) { harness.checkpoint(input.slice(11).trim() || 'User requested checkpoint'); stdout.write(tr('已切换到阶段 {0}。\n', session.frame.epoch)); }
+            } else if (/^\/checkpoint(?:\s|$)/.test(input)) { harness.checkpoint(input.slice(11).trim() || 'User requested checkpoint'); stdout.write(tr('已切换到阶段 {0}。\n', session.frame.epoch)); }
             else if (input.startsWith('/replace ')) {
               const match = /^\/replace\s+(\S+)\s+([\s\S]+)$/.exec(input);
               if (!match) throw new HarnessError('INVALID_COMMAND', tr('用法：/replace <指令 ID> <新内容>'));

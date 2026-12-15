@@ -11,6 +11,7 @@ import type { BackgroundTasks } from './background.js';
 import { TokenCounter } from './tokens.js';
 import { Workspace } from './workspace.js';
 import type { Extensions } from './extensions.js';
+import type { AskUser } from './interaction.js';
 import type { Approver } from './permissions/manager.js';
 import { redactSecrets } from './security.js';
 import { WORKSPACE_WRITE_TOOLS } from './prompts.js';
@@ -24,6 +25,7 @@ export interface RunHooks {
   signal?: AbortSignal;
 }
 interface CompletedTool {
+  display?: unknown;
   call: ToolCall; result: string; full?: string | undefined; artifactId?: string | undefined; ok: boolean; durationMs: number;
 }
 
@@ -46,14 +48,17 @@ export class Harness {
   private pendingArchiveSearch: string | null = null;
   private readonly failures: ToolFailures;
   constructor(readonly store: Store, readonly config: Config, readonly provider: Provider, readonly session: Session, background?: BackgroundTasks,
-    private readonly extensions?: Extensions, ask?: Approver) {
+    private readonly extensions?: Extensions, ask?: Approver, askUser?: AskUser) {
     if (session.providerIdentity !== provider.identity) throw new HarnessError('PROVIDER_MISMATCH', 'Resume with the same API endpoint, provider and model. Start a new session to switch; opaque state is not portable.');
     this.workspace = new Workspace(store.root, store);
     this.failures = new ToolFailures(config);
     this.tokens = new TokenCounter(config.encoding);
-    this.context = new ContextManager(store, this.workspace, this.tokens, config);
-    this.tools = new ToolRegistry(store, this.workspace, session, this.tokens, config, background, extensions, ask);
-    this.context.setTools(this.tools.definitions());
+    this.tools = new ToolRegistry(store, this.workspace, session, this.tokens, config, background, extensions, ask, askUser);
+    const files = this.tools.enabled('filesystem');
+    this.context = new ContextManager(store, this.workspace, this.tokens, files ? config : {...config,preloadFiles:false}, {
+      files, batchEdits:this.tools.enabled('workspace'), external:this.tools.external,
+    });
+    this.context.setTools(this.tools.definitions().filter(tool => !config.lazyTools || !this.tools.external.has(tool.name) || session.frame.toolNames?.includes(tool.name)));
   }
   get isRunning(): boolean { return this.running; }
   replaceInstruction(id: string, text: string): void {
@@ -92,7 +97,8 @@ export class Harness {
       this.context.append(this.session, { kind: 'user', text }, true);
     });
     hooks.onEvent?.({ type: 'user', sessionId: this.session.id, text });
-    const preload = canPreload(this.config, this.session);
+    this.extensions?.addons.emit('turn.start',{sessionId:this.session.id});
+    const preload = this.tools.enabled('filesystem') && canPreload(this.config, this.session);
     if (preload) {
       this.context.primeFiles(text);
       this.context.primeKnownFiles(this.session, text);
@@ -100,7 +106,7 @@ export class Harness {
     }
     this.tools.primeUserTools(text);
     const skills = this.extensions?.skills;
-    if (skills?.available) {
+    if (this.tools.enabled('skills') && skills?.available) {
       const selected = skills.mentioned(text);
       if (selected.length) this.tools.primeUserTools('skill_read');
       let remaining = Math.min(toolPreviewTokens(this.config) * 2, this.config.workingSetTokens);
@@ -172,7 +178,10 @@ export class Harness {
     try { this.store.transaction(() => {
       for (const [index, result] of results.entries()) {
         const { call, artifactId, ok } = result;
-        if (artifactId) this.store.event(this.session.id, 'tool_result', { callId: call.id, name: call.name, artifactId, ok });
+        if (artifactId) {
+          const event = this.store.event(this.session.id, 'tool_result', { callId: call.id, name: call.name, artifactId, ok });
+          if (result.display != null) this.store.saveDisplay(event, result.display);
+        }
         this.store.finishTool(this.session.id, call.id, result.result);
         const item = { kind: 'tool' as const, callId: call.id, text: result.result };
         this.session.frame.items.push(item);
@@ -188,6 +197,7 @@ export class Harness {
       throw error;
     }
     for (const { call, ok, result, durationMs } of results) {
+      this.extensions?.addons.emit('tool.end', {name:call.name,ok});
       hooks.onTool?.(call.name, ok);
       hooks.onEvent?.({ type: 'tool_end', sessionId: this.session.id, callId: call.id, name: call.name, ok, result, durationMs });
     }
@@ -197,12 +207,14 @@ export class Harness {
     let input: unknown;
     try { input = JSON.parse(call.arguments); } catch { input = { __invalid_arguments: call.arguments }; }
     const output = await this.tools.execute(call.name, input, signal, false);
-    return { call, result: output.inline, full: output.full, artifactId: output.artifactId, ok: output.ok, durationMs: performance.now() - started };
+    if (call.name === 'askUserQuestion' && signal?.aborted && !output.ok) signal.throwIfAborted();
+    return { call, display:output.display, result: output.inline, full: output.full, artifactId: output.artifactId, ok: output.ok, durationMs: performance.now() - started };
   }
   private async resolveTools(calls: ToolCall[], hooks: RunHooks, recovering: boolean, run: RunRecord): Promise<void> {
     if (!recovering && this.failures.canParallelize(calls) && !this.store.queued(this.session.id).length) {
       return this.resolveToolsParallel(calls, hooks, run);
     }
+    const prompt = calls.find(call => call.name === 'askUserQuestion');
     let repeatedFailure = false;
     let mutationFailed = false;
     let taskStateFailed = false;
@@ -213,34 +225,39 @@ export class Harness {
       const existing = recovering ? this.store.toolRun(this.session.id, call.id) : null;
       if (!existing) this.store.startTool(this.session.id, call.id, call.name, call.arguments);
       let result: string;
+      let display: unknown;
       let fullResult: string | undefined;
       let artifactId: string | undefined;
       let ok = false;
       const runsCommand = call.name === 'command_run' || call.name === 'background_start';
-      if (existing) {
+      if (existing && call === prompt && existing.status === 'started' && existing.name === call.name && existing.arguments === call.arguments && !this.store.queued(this.session.id).length) {
+        ({ result, full: fullResult, artifactId, ok } = await this.executeTool(call,hooks.signal));
+      } else if (existing) {
         if (existing.name !== call.name || existing.arguments !== call.arguments) throw new HarnessError('DUPLICATE_TOOL_ID', 'Provider reused a tool ID for a different operation');
         if (existing.status === 'finished' && existing.result) { result = existing.result; ok = JSON.parse(result).ok === true; }
         else {
           result = JSON.stringify({ ok: false, error: { code: 'INTERRUPTED_TOOL', message: 'Execution was interrupted; outcome may be unknown. Inspect files/history before retrying. The harness did not replay the operation.' } });
           this.session.state.handoff += `\nRecovery of ${call.name} (${call.id}): ${result}`;
         }
+      } else if (prompt && call !== prompt) {
+        result = JSON.stringify({ok:false,error:{code:'QUESTION_PENDING',message:'Not started. Reassess this call after the user answers.'}});
       } else if (taskStateFailed && (WORKSPACE_WRITE_TOOLS.has(call.name) || runsCommand)) {
         result = JSON.stringify({ ok: false, error: { code: 'TASK_STATE_FAILED', message: 'An earlier task_update in this batch failed. Save the required execution state before retrying this mutation or command.' } });
       } else if (mutationFailed && runsCommand) {
         result = JSON.stringify({ ok: false, error: { code: 'VERIFICATION_CANCELLED', message: 'An earlier file mutation in this batch failed. The verification command was not run against an unchanged or partially updated workspace. Inspect the edit failure before retrying.' } });
-      } else if (recovering || this.store.queued(this.session.id).length > 0) {
+      } else if (recovering && call !== prompt || this.store.queued(this.session.id).length > 0) {
         result = JSON.stringify({ ok: false, error: { code: 'CANCELLED_TOOL', message: 'This tool was not started because the run was interrupted or new user steering arrived. Reassess the current user directives before making a new call.' } });
         this.session.state.handoff += `\nRecovery of ${call.name} (${call.id}): ${result}`;
       } else if (this.failures.blocked(call)) {
         result = JSON.stringify({ ok: false, error: { code: 'REPEATED_TOOL_FAILURE', message: 'Tool repeatedly failed. Inspect the error and change the approach before resuming.' } });
         repeatedFailure = true;
       } else {
-        ({ result, full: fullResult, artifactId, ok } = await this.executeTool(call, hooks.signal));
+        ({ result, full: fullResult, artifactId, ok, display } = await this.executeTool(call, hooks.signal));
         this.failures.record(call, ok);
       }
       if (!ok && WORKSPACE_WRITE_TOOLS.has(call.name)) mutationFailed = true;
       if (!ok && call.name === 'task_update') taskStateFailed = true;
-      this.recordTools([{ call, result, full: fullResult, artifactId, ok, durationMs: performance.now() - started }], hooks, run);
+      this.recordTools([{ call, display, result, full: fullResult, artifactId, ok, durationMs: performance.now() - started }], hooks, run);
     }
     if (repeatedFailure) throw new HarnessError('LOOP_DETECTED', 'Repeated identical tool failures stopped this run. All results are saved; inspect the cause before continuing.');
   }
@@ -261,6 +278,7 @@ export class Harness {
     this.running = true; this.failures.clear();
     const started = performance.now();
     const run: RunRecord = { id: newId('run'), sessionId: this.session.id, startedAt: new Date().toISOString(), finishedAt: null, status: 'running', error: null, inputTokens: 0, outputTokens: 0, toolCalls: 0, durationMs: 0 };
+    this.tools.waitingMs = 0;
     let spentInput = 0;
     let ttfsMs: number | null = null;
     this.session.status = 'running'; this.store.saveSession(this.session); this.store.saveRun(run);
@@ -300,7 +318,7 @@ export class Harness {
             if (value && (firstTextAt !== null || /\S/u.test(value))) {
               lastTextAt = performance.now();
               firstTextAt ??= lastTextAt;
-              ttfsMs ??= firstTextAt - started;
+              ttfsMs ??= Math.max(0, firstTextAt - started - this.tools.waitingMs);
             }
             partialText += value; hooks.onText?.(value);
             hooks.onEvent?.({ type: 'text', sessionId: this.session.id, text: value });
@@ -314,7 +332,7 @@ export class Harness {
         const metrics: Metrics = { sessionId: this.session.id, runId: run.id, requestedTools: reply.calls.length, epoch: this.session.frame.epoch, estimatedInputTokens: prepared.estimatedTokens,
           fullHistoryEstimate: prepared.fullHistoryEstimate, durationMs: performance.now() - requestStarted, firstTokenMs: reply.firstTokenMs,
           contextBreakdown: prepared.breakdown, preparationMs, ...(reply.streamTimings ? {streamTimings:reply.streamTimings} : {}), cache: prepared.cache, ...(reply.cacheHints ? { cacheHints: reply.cacheHints } : {}), estimatedCost: usageCost(reply.usage, this.config.pricing), ...reply.usage };
-        if (ttfsMs === null && reply.text.trim()) ttfsMs = performance.now() - started;
+        if (ttfsMs === null && reply.text.trim()) ttfsMs = Math.max(0, performance.now() - started - this.tools.waitingMs);
         if (!reply.calls.length && !this.store.queued(this.session.id).length) {
           const outputMs = firstTextAt === null || lastTextAt === null ? 0 : lastTextAt - firstTextAt;
           const tokens = reply.usage.outputTokens - (reply.usage.reasoningTokens ?? 0);
@@ -348,6 +366,7 @@ export class Harness {
       hooks.onEvent?.({ type: 'error', sessionId: this.session.id, message: run.error });
       throw error;
     } finally {
+      this.extensions?.addons.emit('turn.end',{sessionId:this.session.id,status:run.status});
       run.durationMs = performance.now() - started; run.finishedAt = new Date().toISOString();
       this.store.saveRun(run); this.store.saveSession(this.session); this.running = false;
       hooks.onEvent?.({ type: 'status', sessionId: this.session.id, status: this.session.status, message: this.session.status === 'idle' ? tr('等待输入') : this.session.status === 'interrupted' ? tr('已中断，可继续') : tr('执行失败，可检查后继续') });

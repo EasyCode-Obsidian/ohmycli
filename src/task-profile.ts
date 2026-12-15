@@ -5,7 +5,7 @@ export type TaskProfile = 'dialogue' | 'reading' | 'workspace';
 export const documentPath = /\.(?:md|markdown|txt|csv|tsv)$/i;
 export const tablePath = /\.(?:csv|tsv)$/i;
 const readableSource = /^\.(?:[cm]?[jt]sx?|py|java|go|rs|cs|rb|kt|cpp|c|h)$/i;
-const lightweightTools = new Set(['tools_enable', 'file_read', 'file_search', 'directory_list', 'artifact_read', 'memory_search', 'history_read', 'git_status', 'git_diff', 'web_search', 'web_open']);
+const lightweightTools = new Set(['askUserQuestion', 'tools_discover', 'tools_enable', 'file_read', 'file_search', 'directory_list', 'artifact_read', 'memory_search', 'history_read', 'git_status', 'git_diff', 'web_search', 'web_open']);
 
 export function isLightweight(profile: TaskProfile | undefined, tools: string[] | undefined): boolean {
   return (profile === 'dialogue' || profile === 'reading') && !!tools?.every(name => lightweightTools.has(name));

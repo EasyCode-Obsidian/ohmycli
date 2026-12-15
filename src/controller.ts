@@ -14,6 +14,9 @@ import { VERSION } from './version.js';
 import { setLanguage, tr } from './i18n.js';
 import { budgetBounds, presentContextBudget } from './budget.js';
 import type { Extensions } from './extensions.js';
+import { Workspace } from './workspace.js';
+import { ToolRegistry } from './tools.js';
+import { Questions } from './interaction.js';
 import { Approvals } from './permissions/approvals.js';
 import { readPermissions, savePermissions } from './permissions/policy.js';
 
@@ -59,6 +62,7 @@ export class AgentController {
   readonly progress = new Map<string, ActivityState>();
   readonly background: BackgroundTasks;
   readonly modelInterfaces: ModelInterfaces;
+  readonly questions = new Questions(() => this.notify(true,false));
   readonly approvals = new Approvals(() => this.notify(true, false));
   readonly extensions: Extensions | undefined;
   private listeners = new Set<() => void>();
@@ -111,10 +115,14 @@ export class AgentController {
   harness(id = this.selectedId): Harness {
     let harness = this.harnesses.get(id);
     if (!harness) {
-      harness = new Harness(this.store, this.config, this.provider(this.config), this.store.getSession(id), this.background, this.extensions, this.approvals.request);
+      harness = new Harness(this.store, this.config, this.provider(this.config), this.store.getSession(id), this.background, this.extensions, this.approvals.request, this.questions.request);
       this.harnesses.set(id, harness);
     }
     return harness;
+  }
+  addonTools() {
+    return this.harnesses.get(this.selectedId)?.tools ?? new ToolRegistry(this.store,new Workspace(this.store.root,this.store),this.session(),
+      new TokenCounter(this.config.encoding),this.config,this.background,this.extensions,this.approvals.request,this.questions.request);
   }
   refreshExtensions(): void {
     for (const id of this.harnesses.keys()) {
@@ -357,8 +365,12 @@ export class AgentController {
       this.lastError = null;
     }
     if (this.config.language !== updated.language) setLanguage(updated.language);
+    const readonlyChanged = (this.config.permissionMode === 'readonly') !== (updated.permissionMode === 'readonly');
+    if (readonlyChanged) this.extensions?.addons.close();
     this.config = updated;
     for (const [id, harness] of this.harnesses) {
+      harness.config.permissionMode = updated.permissionMode;
+      if (readonlyChanged) harness.tools.refreshAddons();
       if (!authenticationChanged && !providerChanged(harness.config, updated)) Object.assign(harness.config, updated);
       else if (id !== this.activeId) this.harnesses.delete(id);
       else this.retireActiveHarness = true;

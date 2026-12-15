@@ -1,5 +1,17 @@
-import { tr, localized } from '../i18n.js';
-export interface CompletionItem { name: string; description: string; arguments?: string }
+import type { RegisteredCommand } from '../../packages/sdk/dist/index.js';
+import { tr, localized, locale } from '../i18n.js';
+export interface CompletionItem {
+  name: string;
+  description: string;
+  arguments?: string | undefined;
+  aliases?: string[] | undefined;
+  completions?: string[] | undefined;
+  insertText?: string;
+}
+export function completionItems(commands: RegisteredCommand[]): CompletionItem[] {
+  return commands.map(command => ({ name: '/' + command.name, description: command.title, arguments: command.usage,
+    aliases: command.aliases?.map(alias => '/' + alias), completions: command.completions }));
+}
 export const SLASH_COMMANDS = localized((): CompletionItem[] => [
   { name: '/help', description: tr('快捷键与命令') },
   { name: '/new', description: tr('新建会话') },
@@ -11,6 +23,7 @@ export const SLASH_COMMANDS = localized((): CompletionItem[] => [
   { name: '/memory', description: tr('查看或搜索记忆'), arguments: tr('[关键词]') },
   { name: '/continue', description: tr('继续执行') },
   { name: '/settings', description: tr('打开设置') },
+  { name: '/addons', description: locale() === 'zh' ? '插件、工具与布局' : 'Addons, tools and layouts' },
   { name: '/models', description: tr('管理模型接口和 API Key') },
   { name: '/scope', description: tr('查看或切换会话存储'), arguments: '[user|project]' },
   { name: '/bottom', description: tr('回到底部并跟随输出') },
@@ -33,8 +46,26 @@ export const SLASH_COMMANDS = localized((): CompletionItem[] => [
   { name: '/exit', description: tr('退出') },
 ]);
 
-export function matchingCommands(input: string): CompletionItem[] {
-  if (!input.startsWith('/') || /\s/.test(input)) return [];
+export function matchingCommands(input: string, extra: CompletionItem[] = []): CompletionItem[] {
+  if (!input.startsWith('/')) return [];
   const query = input.toLowerCase();
-  return SLASH_COMMANDS().filter(command => command.name.startsWith(query));
+  const separator = query.search(/\s/);
+  if (separator >= 0) {
+    const name = query.slice(0, separator);
+    const item = extra.find(command => command.name.toLowerCase() === name || command.aliases?.some(alias => alias.toLowerCase() === name));
+    if (!item?.completions) return [];
+    const prefix = query.slice(separator).trimStart();
+    return item.completions.filter(value => value.toLowerCase().startsWith(prefix) && value.toLowerCase() !== prefix)
+      .map(value => ({ name: value, description: item.description, insertText: input.slice(0, separator) + ' ' + value }));
+  }
+  const matches = SLASH_COMMANDS().filter(command => command.name.startsWith(query));
+  for (const command of extra) {
+    if (command.name.toLowerCase().startsWith(query)) matches.push(command);
+    if (query.length > 1) for (const alias of command.aliases ?? []) {
+      if (alias.toLowerCase().startsWith(query)) matches.push({ ...command, name: alias, description: command.name + ' · ' + command.description });
+    }
+  }
+  const exact = matches.findIndex(command => command.name.toLowerCase() === query);
+  if (exact > 0) matches.unshift(...matches.splice(exact, 1));
+  return matches;
 }

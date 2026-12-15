@@ -1,4 +1,5 @@
-import { tr, localized } from '../i18n.js';
+import { addonLines, safeNode } from './addon-lines.js';
+import { tr, localized, locale } from '../i18n.js';
 import stringWidth from 'string-width';
 import { defaultAssistantName, defaultUserName } from '../config.js';
 import type { ConversationEvent } from '../store.js';
@@ -17,6 +18,7 @@ export function sessionActionWidths() {
 export { appendMessage, messageLines } from './messages.js';
 
 const toolTitles = localized((): Record<string, string> => ({
+  askUserQuestion: locale() === 'zh' ? '询问用户' : 'Ask user', tools_discover: locale() === 'zh' ? '发现工具' : 'Discover tools',
   file_read: tr('读取'), path_stat: tr('检查'), directory_list: tr('列出目录'), file_search: tr('搜索文件'), file_create: tr('创建'),
   file_write: tr('修改'), file_edit: tr('修改'), file_splice: tr('修改'), file_apply_patch: tr('应用补丁'), file_batch_edit: tr('批量修改'),
   file_move: tr('移动'), file_copy: tr('复制'), file_delete: tr('删除'), directory_create: tr('创建目录'), directory_move: tr('移动目录'),
@@ -57,7 +59,7 @@ export function toolSummary(name: string, input: string | Record<string, unknown
   return truncateCells(oneLine(`${title} ${target}`), 72);
 }
 
-type ToolReceipt = { callId: string; name: string; ok: boolean; artifactId: string };
+type ToolReceipt = { callId: string; name: string; ok: boolean; artifactId: string; display?: {owner:string; node:unknown} };
 type MessageTool = { key: string; call: ToolCall | undefined; text: string | undefined; receipt: ToolReceipt | undefined };
 const internalToolNames = new Set(['task_update', 'memory_save', 'memory_retire', 'context_checkpoint', 'context_release']);
 
@@ -102,6 +104,27 @@ function messageToolLines(tools: MessageTool[], width: number, expanded: boolean
     }
     flushReads();
     const label = name ? toolSummary(name, call?.arguments ?? data ?? {}) : tr('工具结果');
+    if (name === 'askUserQuestion' && ok && data) {
+      const answers = Object.entries(object(data.answers) ?? {});
+      const zh = locale() === 'zh';
+      const title = data.status === 'answered' ? zh ? '已回答 ' + answers.length + ' 个问题' : 'Answered ' + answers.length + ' question(s)'
+        : data.status === 'cancelled' ? zh ? '已取消提问' : 'Question cancelled'
+        : data.status === 'unavailable' ? zh ? '当前无法交互' : 'Interaction unavailable' : zh ? '已跳过提问' : 'Questions skipped';
+      rows.push(...toolSummaryLines(title,[expanded ? '▾' : '▸','success'],width,key,compact));
+      if (expanded) {
+        const questions = object(parseJson(call?.arguments ?? ''))?.questions;
+        for (const [id,answer] of answers) {
+          const item = Array.isArray(questions) ? questions.find(question => question?.id === id) : null;
+          rows.push(...lines(String(item?.question ?? id),width,'muted',key),...lines('  ' + String(answer),width,'accent',key));
+        }
+      }
+      continue;
+    }
+    const display = receipt?.display && safeNode(receipt.display.node);
+    if (display && receipt?.display) {
+      rows.push(...lines(receipt.display.owner,width,'muted',key), ...addonLines(display,width,key));
+      if (!expanded) continue;
+    }
     if (expanded) {
       const value = receipt ? { ...(envelope ?? { ok: receipt.ok, data: parsed ?? text }), artifactId: receipt.artifactId } : parsed ?? text;
       if (rows.length) rows.push(blank);
@@ -118,9 +141,26 @@ function messageToolLines(tools: MessageTool[], width: number, expanded: boolean
   return rows;
 }
 
+export type TimelineCache = Map<string, {signature: string; text: string; rows: DisplayLine[]}>;
+
 export function timeline(events: ConversationEvent[], width: number, expanded: boolean, roomy = true,
-  assistantName = defaultAssistantName, userName = defaultUserName, compact = false, proseWidth = 120): DisplayLine[] {
+  assistantName = defaultAssistantName, userName = defaultUserName, compact = false, proseWidth = 120, cache?: TimelineCache): DisplayLine[] {
   const result: DisplayLine[] = [];
+  const retained = cache && new Set<string>();
+  const format = cache && [width, expanded, roomy, compact, proseWidth, locale(), process.env.INK_SCREEN_READER, new Date().toDateString()];
+  function append(key: string, role: 'assistant' | 'user', text: string, details: MessageDetails, tools?: MessageTool[]) {
+    const signature = cache ? JSON.stringify([format, role, details, tools]) : '';
+    const previous = cache?.get(key);
+    retained?.add(key);
+    if (previous && previous.text === text && previous.signature === signature) {
+      appendMessage(result, previous.rows, width, roomy);
+      return;
+    }
+    const activity = tools?.length ? messageToolLines(tools, messageInnerWidth(width), expanded, compact) : [];
+    const rows = text || activity.length || role === 'user' ? messageLines(text, width, role, key, { ...details, tools: activity }) : [];
+    cache?.set(key, {signature, text, rows});
+    appendMessage(result, rows, width, roomy);
+  }
   const receipts = new Map<string, ToolReceipt>();
   const pendingCalls = new Map<string, MessageTool>();
   let assistant: { key: string; text: string; details: MessageDetails; tools: MessageTool[] } | undefined;
@@ -130,8 +170,7 @@ export function timeline(events: ConversationEvent[], width: number, expanded: b
   const flushAssistant = (): void => {
     if (!assistant) return;
     const { key, text, details, tools } = assistant;
-    const rows = messageToolLines(tools, messageInnerWidth(width), expanded, compact);
-    if (text || rows.length) appendMessage(result, messageLines(text, width, 'assistant', key, { ...details, tools: rows }), width, roomy);
+    append(key, 'assistant', text, details, tools);
     assistant = undefined;
     pendingCalls.clear();
   };
@@ -156,8 +195,7 @@ export function timeline(events: ConversationEvent[], width: number, expanded: b
     const item = event.data as TurnItem;
     if (item.kind === 'user') {
       flushAssistant();
-      const message = messageLines(item.text, width, 'user', key, { timestamp: event.createdAt, userName, estimatedTokens: event.estimatedTokens, roomy, compact, proseWidth });
-      appendMessage(result, message, width, roomy);
+      append(key, 'user', item.text, { timestamp: event.createdAt, userName, estimatedTokens: event.estimatedTokens, roomy, compact, proseWidth });
     } else if (item.kind === 'assistant') {
       if (item.reply.text) flushAssistant();
       if (!item.reply.text && !item.reply.calls.length) continue;
@@ -189,5 +227,6 @@ export function timeline(events: ConversationEvent[], width: number, expanded: b
     }
   }
   flushAssistant();
+  if (cache && retained) for (const key of cache.keys()) if (!retained.has(key)) cache.delete(key);
   return result;
 }
