@@ -1,7 +1,7 @@
 {
   "name": "ohmycli",
   "version": "1.1.0",
-  "description": "A general-purpose CLI assistant with persistent memory and bounded, recoverable working context.",
+  "description": "A token-efficient AI CLI for documents, CSV analysis, code and long conversations, with on-demand context and MCP tools.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -23,7 +23,10 @@
     "dist",
     "!dist/**/*.map",
     "instruction-packs",
-    "README.md"
+    "assets/context.svg",
+    "README.md",
+    "README.en.md",
+    "CONTRIBUTING.md"
   ],
   "bin": {
     "ohmycli": "dist/cli.js"
@@ -34,6 +37,7 @@
   "scripts": {
     "start": "node dist/cli.js",
     "dev": "node --import tsx src/cli.ts",
+    "demo:context": "node --import tsx --test --test-reporter=spec --test-name-pattern=refunds test/context-cost.test.ts",
     "build": "tsc -p tsconfig.build.json",
     "release:pack": "pwsh -NoProfile -File scripts/pack-release.ps1",
     "typecheck": "tsc --noEmit",

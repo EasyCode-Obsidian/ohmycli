@@ -38,6 +38,7 @@ test('ESM URL conversion excludes invalid encoded separators and preserves Commo
  w.write('entry.mjs',[
   'import {value} from "./lib%2fvalue.mjs";',
   'import {value as other} from "./lib%5cvalue.mjs";',
+  'await import("./lib%5Cvalue.mjs");',
   'import {value as broken} from "./%ZZ.mjs";',
   'import {value as directory} from "./lib/value.mjs/";',
   'const literal = require("./literal%20name.cjs");',

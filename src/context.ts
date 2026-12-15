@@ -490,7 +490,7 @@ export class ContextManager {
             } else {
               try {
                 const url = new URL(match[1]!, pathToFileURL(this.workspace.path(relative)));
-                if (url.pathname.endsWith('/')) continue;
+                if (url.pathname.endsWith('/') || /%(?:2f|5c)/i.test(url.pathname)) continue;
                 dependency = this.workspace.relative(relativePath(this.workspace.root, fileURLToPath(url)));
               } catch { continue; }
             }

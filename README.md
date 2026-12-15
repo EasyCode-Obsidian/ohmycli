@@ -1,14 +1,29 @@
-# ohmycli
+# ohmycli · Token-efficient AI CLI
 
-**查完一万行数据，不必把一万行都发给模型。**
+**简体中文** · [English](./README.en.md) · [下载](https://github.com/EasyCode-Obsidian/ohmycli/releases/latest) · [快速开始](#快速开始) · [免密钥演示](#免密钥演示) · [实测数据](#token-效率基准) · [新手任务](https://github.com/EasyCode-Obsidian/ohmycli/contribute) · [MIT](./LICENSE)
 
-ohmycli 是一款以 **Token 效率** 为核心的通用终端 AI 助手。打开存放资料的文件夹，接入你常用的模型，就能让它核对文档、分析表格、起草文稿、排查代码。你不用先把资料拆成小块，也不用在每次追问时重新粘贴背景。
+![ohmycli 在本地扫描一万条退款记录，找到两笔 R-204，合计 168.30 元](./assets/context.svg)
 
-查条款时，模型需要的是原文和例外。算总额时，它需要的是筛选条件和计算结果。追问时，它还得知道你刚刚改了哪条要求。**ohmycli 会根据你在做的事，决定哪些内容在本地处理、哪些交给模型、哪些可以直接复用。**
+**查完一万行数据，不必把一万行都发给模型。** ohmycli 是一款通用 AI 终端助手。你可以用它核对文档、分析 CSV、起草文稿、排查代码，或接着上次的对话继续工作。
 
-> **同一模型，15 项混合任务，两组全部通过。** 相比全量传输，ohmycli 的总 Token 用量减少 **37.87%**，未缓存输入减少 **49.08%**，Token 效率提升 **60.96%**。
+查条款时，它提取原文和例外；算总额时，它可以在本地扫完整张表；追问时，它会检查文件是否变动，再复用已有内容。支持 OpenAI、Anthropic、Gemini 和兼容接口，可通过 MCP 接入外部工具。
 
-[下载 Windows 便携版](https://github.com/EasyCode-Obsidian/ohmycli/releases/latest/download/ohmycli-windows-x64.zip) · [快速开始](#快速开始) · [工作流演示](#一张工单三种读法) · [核心能力](#为什么选择-ohmycli) · [实测数据](#token-效率基准) · [权限与隐私](#权限与隐私)
+> 在[同一模型的 15 项混合任务对照](#token-效率基准)中，两组均通过 **15/15**。相比全量传输，按需组装用量从 69,716 降至 43,312 个 Token，**总用量减少 37.87%**。实际节省取决于任务。
+
+## 免密钥演示
+
+想先看模型到底收到了什么？安装 Node.js 24+ 和 Git 后，运行下面的示例。只想直接使用助手，可以跳到[快速开始](#快速开始)。
+
+```sh
+git clone https://github.com/EasyCode-Obsidian/ohmycli.git
+cd ohmycli
+npm ci
+npm run demo:context
+```
+
+演示在临时目录生成 10,000 条虚构记录，用模拟接口捕获实际组装的请求。你会看到 **2 条匹配、合计 168.30**，以及全文和汇总两种方案的文件 Token 估算。测试还会检查两笔原始金额没有出现在请求消息里。它不调用真实模型，估算值不代表整轮计费用量。
+
+[查看演示源码](https://github.com/EasyCode-Obsidian/ohmycli/blob/main/test/context-cost.test.ts) · [了解上下文选择](https://github.com/EasyCode-Obsidian/ohmycli/blob/main/src/context-cost.ts) · [工作流演示](#一张工单三种读法) · [权限与隐私](#权限与隐私) · [参与贡献](./CONTRIBUTING.md)
 
 ## 一张工单，三种读法
 
@@ -107,7 +122,25 @@ ohmycli exec "对照 研发.md 和 运营.md，按已交付、待确认、下周
 
 ### 1. 选择安装方式
 
-**Windows x64 免安装**：[下载便携版](https://github.com/EasyCode-Obsidian/ohmycli/releases/latest/download/ohmycli-windows-x64.zip)，完整解压后，把要处理的文件夹拖到 `ohmycli.cmd` 上。首次使用会打开配置向导。已内置 Node.js，不需要安装 npm 或 Git。
+**便携版**：内置 Node.js，不需要额外安装 npm 或 Git。在 [Releases](https://github.com/EasyCode-Obsidian/ohmycli/releases/latest) 中按下表找对应文件，用同一版本的 `SHA256SUMS.txt` 校验。如果该版本没有你的便携包，请使用下方三端通用的 `ohmycli.tgz`。
+
+| 系统 | x64（Intel / AMD） | ARM64 |
+| --- | --- | --- |
+| Windows | [下载 ZIP](https://github.com/EasyCode-Obsidian/ohmycli/releases/latest/download/ohmycli-windows-x64.zip) | — |
+| macOS 13.5+ | `ohmycli-macos-x64.tar.gz` | `ohmycli-macos-arm64.tar.gz` |
+| Linux（内核 4.18+、glibc 2.28+） | `ohmycli-linux-x64.tar.gz` | `ohmycli-linux-arm64.tar.gz` |
+
+**Windows**：完整解压 ZIP，把要处理的文件夹拖到 `ohmycli.cmd` 上。首次使用会打开配置向导。
+
+**macOS / Linux**：在终端运行 `uname -m` 确认架构。在下载目录执行以下命令，将示例文件名和工作区路径换成自己的。保留整个解压目录，启动器依赖同目录下的运行时和程序文件。
+
+```sh
+tar -xzf ohmycli-linux-x64.tar.gz
+./ohmycli/ohmycli --version
+./ohmycli/ohmycli -C "$HOME/Documents"
+```
+
+如果 macOS 提示无法验证来源，请优先使用下面的 npm 安装方式。Linux 便携包不适用于仅支持 musl 的发行版。
 
 **Windows / macOS / Linux 命令行安装**：准备好 **Node.js 24 或更高版本**和 npm，直接安装预编译包，无需克隆仓库或登录 npm：
 
@@ -130,7 +163,7 @@ npm install -g .
 ohmycli --version
 ```
 
-在 Windows x64 上使用 PowerShell 7.4 或更高版本运行 `npm run release:pack`，可在 `release/` 生成两个发行包和 SHA-256 校验文件。
+安装 PowerShell 7.4+ 和 `tar` 后，运行 `npm run release:pack` 在 `release/` 生成五个便携包、通用 `ohmycli.tgz` 和 `SHA256SUMS.txt`。只构建当前平台时用 `npm run release:pack -- -NativeOnly`。首次打包需要联网下载运行时和许可证。
 
 </details>
 
@@ -152,7 +185,7 @@ ohmycli setup
 
 ### 3. 开始对话
 
-配置完成后可以直接进入聊天。下次使用时，把同一文件夹拖到便携版启动器上，或在工作目录运行：
+配置完成后可以直接进入聊天。下次使用时，便携版按上面的方式打开同一个工作目录；通过 npm 安装的用户在工作目录运行：
 
 ```sh
 ohmycli

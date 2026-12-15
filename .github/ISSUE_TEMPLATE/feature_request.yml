@@ -1,0 +1,29 @@
+name: 功能建议 / Feature request
+description: 分享实际使用场景和期望的改进。 / Suggest a change based on a real workflow.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先搜索已有建议。示例请使用虚构数据，不要提交密钥或 `.ohmycli/`。
+
+        Search for similar requests first. Use synthetic examples, never API keys or `.ohmycli/`.
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景 / Use case
+      description: 你想完成什么？目前的障碍是什么？ / What are you trying to do and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 期望的结果 / Desired outcome
+      description: 举例说明希望输入什么、得到什么。 / Show an example input and the result you want.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 替代方案及限制 / Alternatives and constraints
+      description: 尝试过哪些方法？是否涉及特定平台、权限或 Token 用量？ / What have you tried? Any platform, permission, or token constraints?

@@ -156,6 +156,31 @@ test('simple requested aggregates scan every row and sum decimals without floati
   assert.notEqual(materialRegion('sales.csv', text, 'sales.csv SUM(amount) WHERE region=East AND status=paid')?.selection.kind, 'aggregate');
 });
 
+test('refunds.csv: scan 10,000 rows locally and send the aggregate, not the ledger', async context => {
+  const sample = fixture([reply('ok')], { permissionMode: 'readonly' });
+  context.after(() => sample.close());
+  const rows = Array.from({ length: 10_000 }, (_, index) => `T-${index + 1},7.01`);
+  rows[31] = 'R-204,128.80';
+  rows[rows.length - 1] = 'R-204,39.50';
+  sample.harness.workspace.write('refunds.csv', ['ticket,amount', ...rows].join('\n'), null);
+  const query = 'From refunds.csv, calculate SUM(amount) WHERE ticket=R-204';
+  await sample.harness.run(query);
+
+  assert.equal(sample.provider.requests.length, 1);
+  const request = sample.provider.requests[0]!;
+  const [file] = materials(request);
+  assert.equal(file?.content, 'ticket,amount');
+  assert.deepEqual(file.selection, { kind: 'aggregate', complete: true, dataRows: 10_000,
+    column: 'ticket', value: 'R-204', count: 2, field: 'amount', sum: '168.30' });
+  assert.doesNotMatch(JSON.stringify(request.items), /128\.80|39\.50|T-9999,7\.01/);
+  const decision = sample.store.metrics(sample.session.id)[0]!.contextBreakdown!.assembly!.decisions![0]!;
+  assert.equal(decision.choice, 'focused');
+  assert.ok(decision.focused !== null && decision.focused < decision.direct);
+  context.diagnostic(query);
+  context.diagnostic(`File evidence: ${file.content} ${JSON.stringify(file.selection)}`);
+  context.diagnostic(`Estimated file tokens only (not billed): full ${decision.direct} → selected ${decision.focused}`);
+});
+
 test('a complete filter is not an incomplete page and still retains rows needing secondary checks', async context => {
   const sample = fixture([reply('ok')]);
   context.after(() => sample.close());
