@@ -11,6 +11,7 @@ export const builtins: Record<string, string> = {
   "skills": "Skill library",
   "mcp": "MCP bridge",
   "interaction": "Ask user questions",
+  "btw": "Side chat and main-thread updates (/btw)",
   "discovery": "Tool discovery"
 };
 export const required = new Set(['context', 'memory', 'task', 'discovery']);

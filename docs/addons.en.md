@@ -32,6 +32,14 @@ Copy `examples/briefing` to a new folder named `briefing`. Run `ohmycli addon bu
 - `addon pack <directory>` includes only the manifest and entry file. `addon install` accepts a built directory, a tgz or a public npm package name, optionally pinned to `@x.y.z` or `@latest`. A registry archive must include `package/addon.json` and the bundled entry. Installation does not run package scripts. Use `-C <workspace>` for a target workspace and `--scope user` for a user-wide install.
 - `addon list` / `info <id>` / `doctor` show status, paths, digests, conflicts and pending trust. `enable` / `disable` switch trusted entries. `set <id> <key> <value>` uses the declared default's type: string, number or boolean. `update [id]` reloads the installation origin. `remove <id>` takes it out of discovery. Updates and removals retain the previous directory as a hidden backup and do not delete author sources or settings.
 
+## Built-in side chat: ohmycli.btw
+
+In the full-screen UI, type `/btw` (or just `btw`) to open the sidebar or `/btw question` to ask directly. The addon is enabled by default; toggle it in `/addons btw`. It adds no model tools. The `btw` command and alias are reserved. Wide terminals dock it on the right; Tab switches panes on narrow screens. Side chat uses the standard layout and restores a custom layout on close. Approvals and user questions take priority.
+
+- Press `Ctrl+O` to toggle main activity. Scroll with the wheel or PgUp/PgDn. Each question goes to the configured model with limited side history and a redacted snapshot of the task, visible conversation, public reasoning summaries (when available), tool names, target paths and result status. Private replay, raw tool output and system instructions are not copied.
+- `Ctrl+N` drafts a note from the current input or latest side answer. Alternatively, type `/notify message`. Review and press Enter to send. A `[BTW]` note uses the normal user queue and permissions. It starts a turn when idle or steers a running task at the next safe boundary, which may cancel tools that have not started. Side chat cannot run tools or send notes automatically.
+- `Ctrl+C` stops side generation. Closing, switching sessions or disabling the addon also cancels pending requests. Completed side turns use a separate table in the session store. The UI displays the last 30 turns. Use `/clear` inside the sidebar or `/btw clear` to clear side history; delivered notes and usage remain. Deleting a parent session deletes its side history.
+
 ## Slash command API
 
 `ohmycli addon create hello command ts` creates a command-only addon. Preview it with `ohmycli addon dev hello /hello Ada`. After enabling, use `ohmycli addon commands` to list addon commands. In the TUI or `ohmycli chat`, `/help hello` and `/hello --help` show metadata without executing addon code. User commands do not add schemas to model requests.

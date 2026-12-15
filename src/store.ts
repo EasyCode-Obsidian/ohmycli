@@ -16,6 +16,7 @@ const now = (): string => new Date().toISOString();
 
 export interface Event { id: number; kind: string; data: unknown; createdAt: string }
 export interface ConversationEvent extends Event { estimatedTokens?: number; modelDurationMs?: number; runDurationMs?: number; runToolCalls?: number; turnSpeed?: Metrics['turnSpeed'] }
+export interface BtwTurn { question: string; answer: string }
 interface SearchHit { type: string; id: string; label: string; excerpt: string }
 type SearchSource = Omit<SearchHit, 'excerpt'> & { text: string };
 
@@ -55,6 +56,11 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS events_session ON events(session_id, id);
       CREATE TABLE IF NOT EXISTS addon_views (event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS btw_turns (
+        id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        question TEXT NOT NULL, answer TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS btw_session ON btw_turns(session_id, id);
       CREATE TABLE IF NOT EXISTS artifacts (
         id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), label TEXT NOT NULL,
         text TEXT NOT NULL, hash TEXT NOT NULL, created_at TEXT NOT NULL
@@ -280,6 +286,16 @@ export class Store {
   }
   metrics(sessionId: string): Metrics[] {
     return this.db.prepare('SELECT data FROM metrics WHERE session_id=? ORDER BY id').all(sessionId).map(row => JSON.parse(row.data as string) as Metrics);
+  }
+  btwTurns(sessionId: string): BtwTurn[] {
+    return this.db.prepare('SELECT question, answer FROM btw_turns WHERE session_id=? ORDER BY id DESC LIMIT 30')
+      .all(sessionId).reverse().map(row => ({ question: String(row.question), answer: String(row.answer) }));
+  }
+  saveBtwTurn(sessionId: string, turn: BtwTurn): void {
+    this.db.prepare('INSERT INTO btw_turns(session_id, question, answer) VALUES (?,?,?)').run(sessionId, turn.question, turn.answer);
+  }
+  clearBtwTurns(sessionId: string): void {
+    this.db.prepare('DELETE FROM btw_turns WHERE session_id=?').run(sessionId);
   }
   historyItems(sessionId: string): TurnItem[] {
     const rows = this.db.prepare("SELECT data FROM events WHERE session_id=? AND kind='turn_item' ORDER BY id").all(sessionId);

@@ -114,7 +114,7 @@ export class OpenAIProvider implements Provider {
     }
     return payload;
   }
-  async generate(request: ContextRequest, onText?: (text: string) => void, signal?: AbortSignal): Promise<ModelReply> {
+  async generate(request: ContextRequest, onText?: (text: string) => void, signal?: AbortSignal, onSummary?: (summary: string) => void): Promise<ModelReply> {
     const generationStarted = performance.now();
     // Let completed response/socket drain callbacks run before dispatching the
     // next request. Synchronous tool/context work alone does not yield to them.
@@ -129,7 +129,7 @@ export class OpenAIProvider implements Provider {
       try {
         adapterAttempts++;
         const attemptOffset = performance.now() - generationStarted;
-        const reply = this.kind === 'responses' ? await this.responses(request, forward, signal) : await this.chat(request, forward, signal);
+        const reply = this.kind === 'responses' ? await this.responses(request, forward, signal, onSummary) : await this.chat(request, forward, signal);
         // The SDK can end iteration normally when its stream is aborted,
         // including after a completion event but before the connection closes.
         signal?.throwIfAborted();
@@ -180,7 +180,7 @@ export class OpenAIProvider implements Provider {
     const key = this.cacheKey(request);
     return key ? { prompt_cache_key: key } : {};
   }
-  private async responses(request: ContextRequest, onText?: (text: string) => void, signal?: AbortSignal): Promise<ModelReply> {
+  private async responses(request: ContextRequest, onText?: (text: string) => void, signal?: AbortSignal, onSummary?: (summary: string) => void): Promise<ModelReply> {
     const started = performance.now();
     const timings: NonNullable<ModelReply['streamTimings']> = {firstEventMs:null,firstTextMs:null,firstArgumentsMs:null,lastTextMs:null,lastArgumentsMs:null,lastContentMs:null,completedMs:null,streamEndMs:null};
     const gaps = {eventCount:0,contentDeltas:0,maxEventGapMs:null as number|null,maxContentGapMs:null as number|null};
@@ -197,6 +197,7 @@ export class OpenAIProvider implements Provider {
       ...this.cacheKeyParam(request),
     };
     let response: OpenAI.Responses.Response | undefined;
+    let summary = '';
     if (this.config.stream) {
       const stream = await this.client.responses.create({ ...body, stream: true }, signal ? { signal } : {});
       for await (const event of stream) {
@@ -208,6 +209,10 @@ export class OpenAIProvider implements Provider {
         if ((event.type === 'response.output_text.delta' || event.type === 'response.refusal.delta' || event.type === 'response.function_call_arguments.delta') && event.delta.length) {
           gaps.contentDeltas++;
           if (timings.lastContentMs !== null) gaps.maxContentGapMs = Math.max(gaps.maxContentGapMs ?? 0, elapsed-timings.lastContentMs);
+        }
+        if (event.type === 'response.reasoning_summary_text.delta' && event.delta) {
+          summary = (summary + event.delta).slice(-4096);
+          onSummary?.(summary);
         }
         if ((event.type === 'response.output_text.delta' || event.type === 'response.refusal.delta') && event.delta.length) {
           timings.firstTextMs ??= elapsed; timings.lastTextMs = elapsed; timings.lastContentMs = elapsed;
@@ -234,9 +239,13 @@ export class OpenAIProvider implements Provider {
     const text = response.output.filter(item => item.type === 'message').flatMap(item => item.content)
       .map(part => part.type === 'output_text' ? part.text : part.type === 'refusal' ? part.refusal : '').join('');
     if (!this.config.stream && text) onText?.(text);
+    const reasoningSummary = response.output.filter(item => item.type === 'reasoning')
+      .flatMap(item => item.summary ?? []).filter(part => part.type === 'summary_text' && typeof part.text === 'string')
+      .map(part => part.text).join('\n').slice(-4096) || summary;
     const calls = response.output.filter(item => item.type === 'function_call').map(item => ({ id: item.call_id, name: item.name, arguments: item.arguments }));
     const details = response.usage?.input_tokens_details as { cached_tokens?: number; cache_write_tokens?: number } | undefined;
     return {
+      ...(reasoningSummary ? { reasoningSummary } : {}),
       text, calls, replay: toResponseInputItems(response.output) as unknown as JsonObject[], firstTokenMs,
       ...(this.config.stream ? {streamTimings:timings} : {}),
       usage: { reported: response.usage != null, inputTokens: response.usage?.input_tokens ?? 0, outputTokens: response.usage?.output_tokens ?? 0,

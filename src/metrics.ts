@@ -29,7 +29,7 @@ function latestRun(conversation: Metrics[]) {
 /** Measured usage and local estimates stay separate; missing usage is never reported as zero cost. */
 export function sessionEfficiency(metrics: Metrics[]) {
   const measured = metrics.filter(m => m.reported);
-  const conversation = metrics.filter(m => m.purpose !== 'title');
+  const conversation = metrics.filter(m => !m.purpose);
   const sum = (key: 'inputTokens' | 'outputTokens') =>
     measured.length ? measured.reduce((total, m) => total + (m[key] ?? 0), 0) : null;
   const inputTokens = sum('inputTokens');

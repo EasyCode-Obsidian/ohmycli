@@ -20,6 +20,7 @@ export interface Usage {
 }
 export interface ModelReply {
   text: string;
+  reasoningSummary?: string;
   calls: ToolCall[];
   // Native response items are opaque. Keep phase/reasoning and tool call IDs intact.
   replay: JsonObject[];
@@ -118,7 +119,7 @@ export interface ContextRequest {
 export interface Provider {
   identity: string;
   kind: ProviderKind;
-  generate(request: ContextRequest, onText?: (text: string) => void, signal?: AbortSignal): Promise<ModelReply>;
+  generate(request: ContextRequest, onText?: (text: string) => void, signal?: AbortSignal, onSummary?: (summary: string) => void): Promise<ModelReply>;
 }
 export interface TurnSpeed {
   ttfsMs: number | null;
@@ -129,7 +130,7 @@ export interface Metrics extends Usage {
   runId?: string;
   turnSpeed?: TurnSpeed;
   requestedTools?: number;
-  purpose?: 'title';
+  purpose?: 'title' | 'btw';
   estimatedCost?: number | null;
   contextBreakdown?: ContextBreakdown;
   sessionId: string;
@@ -205,6 +206,7 @@ export type RunEvent =
   | { type: 'user'; sessionId: string; text: string }
   | { type: 'model_start'; sessionId: string; round: number; context: ContextBreakdown }
   | { type: 'text'; sessionId: string; text: string }
+  | { type: 'summary'; sessionId: string; text: string }
   | { type: 'model_end'; sessionId: string; text: string; toolCalls: number }
   | { type: 'tool_start'; sessionId: string; callId: string; name: string; arguments: string }
   | { type: 'tool_end'; sessionId: string; callId: string; name: string; ok: boolean; result: string; durationMs: number }

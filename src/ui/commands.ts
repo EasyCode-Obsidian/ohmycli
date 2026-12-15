@@ -17,6 +17,7 @@ export const SLASH_COMMANDS = localized((): CompletionItem[] => [
   { name: '/new', description: tr('新建会话') },
   { name: '/sessions', description: tr('打开历史会话') },
   { name: '/state', description: tr('查看当前任务') },
+  { name: '/btw', description: tr('打开侧聊，查看主线程动态'), arguments: tr('[问题]') },
   { name: '/jobs', description: tr('查看后台任务与输出'), arguments: tr('[任务ID]') },
   { name: '/stop', description: tr('停止后台任务'), arguments: tr('<任务ID>') },
   { name: '/changes', description: tr('查看文件改动') },

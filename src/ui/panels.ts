@@ -224,7 +224,7 @@ function usageLines({ metrics, efficiency }: Pick<SessionView, 'metrics' | 'effi
     [tr('缓存已返回'), tr('{0}/{1} 次', efficiency.cacheReportedRequests, efficiency.requests)], [tr('普通输入'), token(efficiency.ordinaryInputTokens)],
     [tr('缓存写入'), efficiency.cacheWriteTokens === null ? tr('未返回') : token(efficiency.cacheWriteTokens) + (efficiency.cacheWriteReportedRequests < efficiency.requests ? tr('（部分）') : '')], [tr('估算费用'), cost],
   ], leftWidth, 'usage:session')];
-  const last = metrics.findLast(metric => metric.purpose !== 'title');
+  const last = metrics.findLast(metric => !metric.purpose);
   const latest = [section(tr('最近对话请求'), rightWidth, 'usage:latest'), ...(last
     ? properties([[tr('完成耗时'), (last.durationMs / 1000).toFixed(2) + 's'],
       [tr('首个输出'), last.firstTokenMs === null ? '—' : (last.firstTokenMs / 1000).toFixed(2) + 's'],
@@ -337,7 +337,7 @@ export function requestLines(metrics: Metrics[], width: number): DisplayLine[] {
   const ms = (value: number | null) => value === null ? '—' : Math.round(value) + ' ms';
   const requests = metrics.flatMap((metric, index) => {
     const key = `request:${index}`;
-    return [section(`${index + 1}  ${metric.purpose === 'title' ? tr('生成标题') : tr('对话请求')}`, width, key, tr('阶段 {0}', metric.epoch)),
+    return [section(`${index + 1}  ${metric.purpose === 'title' ? tr('生成标题') : metric.purpose === 'btw' ? tr('BTW 侧聊') : tr('对话请求')}`, width, key, tr('阶段 {0}', metric.epoch)),
       ...properties([
         [tr('实际输入'), metric.reported ? number(metric.inputTokens) + (metric.inputTokensComplete === false ? tr('（部分）') : '') : tr('未返回')],
         [tr('实际输出'), metric.reported ? number(metric.outputTokens) : tr('未返回')],
@@ -526,6 +526,7 @@ const helpSections = localized((): { title: string; entries: [string, string][] 
   { title: tr('运行与上下文'), entries: [
     ['/continue', tr('从现场继续')], [tr('/jobs [任务ID]'), tr('打开运行中面板或任务详情')],
     [tr('Delete / /stop <任务ID>'), tr('停止后台任务')], ['O / E', tr('查看任务的完整标准输出或标准错误，←→ 翻页')],
+    ['/btw', tr('打开侧聊，查看主线程动态')], ['/btw ' + tr('[问题]'), tr('直接向侧聊提问')],
     ['/bottom', tr('恢复底部跟随')],
     [tr('/budget [最小值 最大值]'), tr('查看或设置输入范围，例如 /budget 64k 96k')],
     [tr('/checkpoint [原因]'), tr('记录任务状态后手动切换阶段')], [tr('/replace <指令ID> <新内容>'), tr('明确替换用户指令')],

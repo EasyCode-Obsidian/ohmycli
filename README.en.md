@@ -99,6 +99,12 @@ Use `defineCommand` to add slash commands with aliases, argument validation and 
 
 [Addon guide](docs/addons.en.md) · [Briefing desk example](examples/briefing/src/index.tsx) · Try it from a source build without separately installing either SDK. Only trust reviewed code: Node child processes are not security sandboxes.
 
+### Ask a question while the main task keeps running
+
+While the main thread checks a report, type `/btw Which figures have you verified so far?`. The same model replies in a separate sidebar without pausing the review. Press `Ctrl+O` to inspect the plan, visible output, tool status and any public reasoning summaries returned by the provider. No summary is invented when none is available.
+
+Side messages stay out of the main conversation by default. To share something, press `Ctrl+N` to edit the last answer, or type `/notify Please check the refund total separately` in the sidebar. Review the note and press Enter to queue it for the main thread, or Esc to cancel. Side questions make separate model requests labeled in `/metrics`.
+
 ### Turn a conversation into a repeatable workflow
 
 Suppose you combine updates from several teams into a report every Friday. Refine the format in the full-screen interface, save the writing guidelines in an instruction pack, and use `ohmycli exec` to run the task from a script:
@@ -274,6 +280,9 @@ ohmycli uses the current directory by default. Use `-C` to choose another worksp
 | Command or shortcut | Action |
 | --- | --- |
 | `/new` · `/sessions` · `/history keyword` | Start a session, open a saved session, or search conversation history |
+| `/btw` · `/btw question` | Open side chat or ask directly; Tab switches focus, Esc closes side chat |
+| Side chat `Ctrl+O` · `Ctrl+N` · `Ctrl+C` | See main thread activity, draft a note, or stop a side response |
+| `/btw clear` | Clear side chat history for this session without changing the main conversation |
 | `/models` | Manage or switch model connections |
 | `/settings` · `Ctrl+T` | Adjust settings and manage skills, instruction packs, and MCP servers |
 | `/changes` · `/diff number` · `/undo number` | List file changes, inspect a diff, or undo a specific change |

@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync, existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { setImmediate as yieldImmediate } from 'node:timers/promises';
 import { Harness, usageCost } from './harness.js';
+import { BtwAddon } from './addons/btw.js';
 import { BackgroundTasks } from './background.js';
 import { Store, digest, initialSessionTitle } from './store.js';
 import { adjustInputCeiling, apiEndpoint, configSchema, saveWorkspaceSettings, switchedProviderDefaults, type Config } from './config.js';
@@ -58,6 +59,7 @@ export class AgentController {
   activeId: string | null = null;
   lastError: string | null = null;
   readonly liveText = new Map<string, string>();
+  readonly liveSummary = new Map<string, string>();
   readonly activity = new Map<string, string>();
   readonly progress = new Map<string, ActivityState>();
   readonly background: BackgroundTasks;
@@ -65,6 +67,9 @@ export class AgentController {
   readonly questions = new Questions(() => this.notify(true,false));
   readonly approvals = new Approvals(() => this.notify(true, false));
   readonly extensions: Extensions | undefined;
+  readonly btw = new BtwAddon(this, () => this.provider(this.config), changed => {
+    if (!this.closed) this.notify(true, changed);
+  });
   private listeners = new Set<() => void>();
   private harnesses = new Map<string, Harness>();
   private paused = new Set<string>();
@@ -125,6 +130,7 @@ export class AgentController {
       new TokenCounter(this.config.encoding),this.config,this.background,this.extensions,this.approvals.request,this.questions.request);
   }
   refreshExtensions(): void {
+    if (!this.btw.enabled) this.btw.close();
     for (const id of this.harnesses.keys()) {
       if (id === this.activeId) this.retireActiveHarness = true;
       else this.harnesses.delete(id);
@@ -135,6 +141,12 @@ export class AgentController {
     const now = Date.now();
     const previous = this.progress.get(event.sessionId);
     const runStartedAt = previous?.runStartedAt ?? now;
+    if (event.type === 'summary') {
+      const first = !this.liveSummary.has(event.sessionId);
+      this.liveSummary.set(event.sessionId, event.text);
+      if (this.btw.isOpen && event.sessionId === this.selectedId) this.notify(first, false);
+      return;
+    }
     if (event.type === 'text') {
       if (!event.text.length) return;
       const firstText = !this.liveText.get(event.sessionId);
@@ -144,6 +156,7 @@ export class AgentController {
       // notifications do not invalidate persisted history/metrics queries.
       this.notify(firstText, false); return;
     }
+    if (event.type === 'model_start' || event.type === 'model_end' || event.type === 'status') this.liveSummary.delete(event.sessionId);
     if (event.type === 'model_start') {
       this.liveText.set(event.sessionId, ''); this.activity.set(event.sessionId, tr('模型响应中 · 第 {0} 轮', event.round));
       this.progress.set(event.sessionId, { phase: 'thinking', startedAt: now, runStartedAt });
@@ -213,12 +226,14 @@ export class AgentController {
   }
   interrupt(): void { if (this.activeId) { this.paused.add(this.activeId); this.aborter?.abort(new Error(tr('用户中断；现场已保存，可继续或输入新指令'))); } }
   newSession(): Session {
+    this.btw.close();
     const session = this.store.createSession(this.identity);
     this.selectedId = session.id; this.lastError = null; this.notify(); return session;
   }
   select(id: string): void {
     const session = this.store.getSession(id);
     if (session.providerIdentity !== this.identity) throw new HarnessError('PROVIDER_MISMATCH', tr('此会话属于其他模型或接口，请使用原配置打开'));
+    if (id !== this.selectedId) this.btw.close();
     this.selectedId = id; this.lastError = null; this.notify();
   }
   private refreshTitle(session: Session): void {
@@ -287,6 +302,7 @@ export class AgentController {
       this.store.saveSession({ ...session, archived });
       if (archived) this.store.cancelQueue(id);
     });
+    if (archived && id === this.selectedId) this.btw.close();
     session.archived = archived;
     this.notify();
   }
@@ -294,6 +310,7 @@ export class AgentController {
     if (this.activeId === id) throw new HarnessError('SESSION_BUSY', tr('先中断任务，再删除会话'));
     if (this.background.hasRunning(id)) throw new HarnessError('SESSION_BUSY', tr('在「运行中」停止该会话的后台任务后再删除'));
     const identity = id === this.selectedId ? this.session().providerIdentity : null;
+    if (id === this.selectedId) this.btw.close();
     this.selectedId = this.store.transaction(() => {
       this.store.deleteSession(id);
       return identity === null ? this.selectedId
@@ -359,6 +376,7 @@ export class AgentController {
   }
   private applyConfig(updated: Config, identity: string, authenticationChanged = false): void {
     const switched = identity !== this.identity;
+    if (switched || authenticationChanged || providerChanged(this.config, updated)) this.btw.close();
     if (switched) {
       this.selectedId = this.store.latestSessionId(identity) ?? this.store.createSession(identity).id;
       this.identity = identity;
@@ -408,7 +426,7 @@ export class AgentController {
     writeFileSync(path, redactSecrets(content), { flag: 'wx' }); return path;
   }
   async close(): Promise<void> {
-    this.closed = true; this.interrupt();
+    this.closed = true; this.btw.close(); this.interrupt();
     for (const { aborter } of this.titleRequests.values()) aborter.abort();
     await Promise.all([this.waitForIdle(), this.background.close()]);
     if (this.notifyTimer) clearTimeout(this.notifyTimer);

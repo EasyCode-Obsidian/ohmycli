@@ -32,6 +32,14 @@ ohmycli addon info local.sample
 - `addon pack <目录>` 仅包含清单和入口文件。`addon install` 接受已构建目录、这种 tgz 或公共 npm 包名（可加 `@x.y.z` 或 `@latest`）。npm 包必须含 `package/addon.json` 和打包后的入口；不会跑安装脚本。用 `-C <工作区>` 指定目标，`--scope user` 改为用户级安装。
 - `addon list` / `info <id>` / `doctor` 查看状态、目录、摘要、冲突和待信任项。`enable` / `disable` 切换已信任项。`set <id> <key> <value>` 按默认值类型解析字符串、布尔或数字。`update [id]` 重读安装来源，`remove <id>` 移出加载目录。更新和移除会将原目录重命名为隐藏备份，不删除开发源码或设置。
 
+## 内置侧聊 ohmycli.btw
+
+全屏界面输入 `/btw`（或单独输入 `btw`）打开，`/btw 问题` 直接提问。它默认启用，可在 `/addons btw` 中停用。侧聊不注册模型工具；第三方命令和别名不能占用 `btw`。宽屏右侧并排显示，窄屏用 Tab 在两个窗口间切换。侧聊使用标准布局，关闭后恢复插件布局。审批与用户提问优先。
+
+- `Ctrl+O` 切换主线程动态，滚轮或 PgUp/PgDn 翻阅。侧聊提问只向当前模型发送问题、有限的侧聊历史和脱敏的主线程快照，包括任务、可见消息、公开推理摘要（若有）及工具名、目标路径和结果状态等；不复制私有回放、完整工具输出或系统指令。
+- `Ctrl+N` 起草通知，默认取输入框内容或最近的侧聊回答。也可输入 `/notify 内容`，核对后再按 Enter。通知带 `[BTW]` 标记，走现有用户消息队列和权限流程；空闲时启动新一轮，运行中在下一个安全边界处理，尚未开始的工具可能会取消。侧聊本身不能执行工具或自动发送通知。
+- `Ctrl+C` 停止侧聊生成；关闭、切换会话或停用插件也会中止未完成请求。完成的侧聊保存在当前会话库的独立表中，界面显示最近 30 轮。`/clear`（侧栏内）或 `/btw clear` 清空侧聊；已发给主线程的通知及用量记录不随之删除。删除主会话会关联删除侧聊。
+
 ## 斜杠命令 API
 
 `ohmycli addon create hello command ts` 创建不带工具或 UI 的命令插件。用 `ohmycli addon dev hello /hello Ada` 预览。启用后，`ohmycli addon commands` 列出插件命令；在全屏界面或 `ohmycli chat` 输入 `/help hello` 或 `/hello --help` 查看帮助，不执行插件代码。命令由用户触发，不占模型工具列表。

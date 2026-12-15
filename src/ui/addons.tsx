@@ -47,7 +47,7 @@ export function useAddons(controller:AgentController,width:number,height:number,
   const visible = manager.visible || !!page;
   const candidate = regions.get('layout')?.widgets[0];
   const protectedView = !!controller.approvals.pending || !!controller.questions.pending || manager.visible;
-  const layout = standard || protectedView ? undefined : candidate;
+  const layout = standard || protectedView || controller.btw.isOpen ? undefined : candidate;
   const active = page ?? layout;
   const controls = active ? fields(active.node) : [];
   const selected = controls[cursor];

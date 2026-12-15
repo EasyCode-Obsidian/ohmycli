@@ -322,7 +322,7 @@ export class Harness {
             }
             partialText += value; hooks.onText?.(value);
             hooks.onEvent?.({ type: 'text', sessionId: this.session.id, text: value });
-          }, signal);
+          }, signal, text => hooks.onEvent?.({ type: 'summary', sessionId: this.session.id, text }));
         } catch (error) {
           const partial = partialText ? this.store.artifact(this.session.id, 'incomplete model text (not a completed response)', partialText) : null;
           this.store.event(this.session.id, 'provider_error', { message: redactSecrets(error instanceof Error ? error.message : String(error)), partialTextArtifactId: partial?.id ?? null });

@@ -2,6 +2,7 @@ import React from 'react';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { render } from 'ink-testing-library';
+import stringWidth from 'string-width';
 import { join } from 'node:path';
 import { cpSync, mkdirSync, writeFileSync } from 'node:fs';
 import { fixture, reply, call } from './helpers.js';
@@ -15,8 +16,8 @@ import { Card, Row, Text, Progress } from '../packages/ui/dist/index.js';
 import { questionInput } from '../packages/sdk/dist/index.js';
 
 const wait = (delay=80) => new Promise(resolve=>setTimeout(resolve,delay));
-async function open(context:TestContext, custom:boolean|'briefing'=false) {
-  const sample = fixture([],{model:'test-model',uiAnimations:false});
+async function open(context:TestContext, custom:boolean|'briefing'=false, columns = 106, language: 'zh' | 'en' = 'zh') {
+  const sample = fixture([],{model:'test-model',uiAnimations:false,language,uiMouse:true});
   const extensions = new Extensions(sample.store.locations);
   if (custom === 'briefing') {
     const directory = join(sample.root,'briefing');
@@ -38,8 +39,8 @@ async function open(context:TestContext, custom:boolean|'briefing'=false) {
     extensions.addons.setEnabled(item.id,true,product.digest);
   }
   const controller = new AgentController(sample.store,sample.config,()=>sample.provider,sample.session.id,{extensions});
-  const app = render(<TerminalApp controller={controller} dimensions={{columns:106,rows:34}}/>);
-  Object.defineProperty(app.stdout,'columns',{value:106,configurable:true});app.stdout.emit('resize');
+  const app = render(<TerminalApp controller={controller} dimensions={{columns,rows:34}}/>);
+  Object.defineProperty(app.stdout,'columns',{value:columns,configurable:true});app.stdout.emit('resize');
   context.after(async()=>{app.unmount();app.cleanup();await controller.close();await extensions.close();sample.close();});
   const screen = () => app.lastFrame() ?? '';
   const expect = async (pattern:RegExp) => {
@@ -50,6 +51,84 @@ async function open(context:TestContext, custom:boolean|'briefing'=false) {
   await wait();
   return {sample,controller,app,screen,expect,press};
 }
+
+test('BTW docks alongside chat, switches drafts and requires confirmation before sending to the main thread', async context => {
+  const { sample, controller, press, screen, expect } = await open(context);
+  await press('/btw'); await press('\r');
+  await expect(/BTW 侧聊/);
+  assert.match(screen(), /ohmycli 2\./);
+  assert.equal(sample.provider.requests.length, 0);
+  await press('side draft'); await press('\t'); await press('main draft');
+  assert.match(screen(), /side draft/);
+  assert.match(screen(), /main draft/);
+  await press('\t');
+  sample.provider.script.push(reply('A side answer'));
+  await press('\r'); await expect(/A side answer/);
+  await press('\u000e'); await expect(/审核通知/);
+  assert.equal(sample.store.historyItems(sample.session.id).length, 0);
+  await press('\u001b');
+  await press('/notify corrected plan'); await press('\r'); await expect(/审核通知/);
+  assert.equal(sample.provider.requests.length, 1);
+  sample.provider.script.push(reply('Noted'), reply('Plan'));
+  await press('\r'); await controller.waitForIdle();
+  await expect(/已通知主线程/);
+  assert.deepEqual(controller.session().instructions.map(item => item.text), ['[BTW] corrected plan']);
+  assert.match(screen(), /main draft/);
+  await press('\u000f'); await expect(/Noted/);
+  await press('\u000f'); await press('\u001b');
+  assert.doesNotMatch(screen(), /BTW 侧聊|A side answer/);
+  assert.match(screen(), /main draft/);
+});
+
+test('BTW narrow drawer scrolls independently and defers to questions and native approvals', async context => {
+  const { sample, controller, app, press, screen, expect } = await open(context, false, 68, 'en');
+  const answer = Array.from({ length: 70 }, (_, index) => 'Line ' + (index + 1)).join('\n\n');
+  sample.provider.script.push(reply(answer));
+  await press('/btw Explain'); await press('\r'); await expect(/Line 70/);
+  assert.match(screen(), /BTW Side chat/);
+  assert.doesNotMatch(screen(), /ohmycli 2\./);
+  assert.ok(screen().split('\n').every(line => stringWidth(line) <= 68));
+  assert.ok(screen().split('\n').length < 34);
+  app.stdin.emit('ohmycli:wheel', { x: 12, y: 12, direction: -1, ctrl: true });
+  await wait(100);
+  assert.doesNotMatch(screen(), /Line 70/);
+  await press('\u001b[6~'); await expect(/Line 70/);
+  await press('my draft'); await press('\t'); await expect(/ohmycli 2\./);
+  assert.doesNotMatch(screen(), /my draft/);
+  await press('\t'); await expect(/my draft/);
+  const approval = controller.approvals.request({sessionId:sample.session.id,workspace:sample.root,operations:[{title:'Review file',detail:'Disk write'}]});
+  await expect(/Review file/);
+  assert.doesNotMatch(screen(), /BTW Side chat/);
+  assert.throws(() => controller.btw.notifyMain('no'), /prompt first/);
+  await press('\u001b'); assert.equal(await approval, 'deny');
+  const ask = controller.questions.request(questionInput.parse({questions:[{id:'field',type:'text',question:'Choose a topic'}]}));
+  await expect(/Choose a topic/); await press('\u001b'); assert.equal((await ask).status, 'cancelled');
+  await expect(/my draft/);
+  await press('\u0015'); await press('/clear'); await press('\r');
+  await expect(/Side chat cleared/);
+  assert.equal(sample.provider.requests.length, 1);
+});
+
+test('BTW stops a side request without interrupting an active main task and restores the custom layout', async context => {
+  const { sample, controller, screen, press, expect } = await open(context, true);
+  await expect(/Replacement layout/);
+  let finishMain!: () => void;
+  let finishSide!: () => void;
+  sample.provider.script.push(() => new Promise(resolve => { finishMain = () => resolve(reply('Main done')); }),
+    () => new Promise(resolve => { finishSide = () => resolve(reply('Ignored')); }), reply('Title'));
+  controller.submit('Main question');
+  await wait(120);
+  await press('/btw Other question'); await press('\r'); await expect(/BTW 侧聊/);
+  assert.doesNotMatch(screen(), /Replacement layout/);
+  assert.equal(controller.btw.busy, true);
+  await press('\u0003');
+  assert.equal(controller.btw.busy, false);
+  assert.equal(controller.activeId, sample.session.id);
+  finishSide(); finishMain(); await controller.waitForIdle();
+  assert.equal(controller.session().status, 'idle');
+  assert.deepEqual(sample.store.btwTurns(sample.session.id), []);
+  await press('\u001b'); await expect(/Replacement layout/);
+});
 
 test('question dialog accepts multi-select, back, custom input and keeps answers in the timeline',async context=>{
   const {sample,controller,press,expect} = await open(context);

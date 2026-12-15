@@ -39,6 +39,7 @@ import { Welcome } from './welcome.js';
 import { useQuestions } from './questions.js';
 import { useAddons } from './addons.js';
 import { useApproval } from './approval.js';
+import { BtwSidebar, type BtwControls } from './btw.js';
 
 const MemoSidebar = React.memo(Sidebar);
 const MemoHeader = React.memo(TerminalHeader);
@@ -103,6 +104,10 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   const [dismissedInput, setDismissedInput] = useState<EditorState | null>(null);
   const [sidebarHidden, setSidebarHidden] = useState(controller.config.uiSidebarHidden);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [sideFocus, setSideFocus] = useState(false);
+  const side = useRef<BtwControls>(null);
+  const btw = controller.btw;
+  useEffect(() => () => btw.close(), [btw]);
   const input = commandEditor ?? editor;
   const inputFocused = !listFocused || commandEditor !== null;
 
@@ -150,7 +155,7 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
     timer.unref?.();
     return () => clearInterval(timer);
   }, [jobsTicking]);
-  const lastMetric = useMemo(() => metrics.findLast(metric => metric.purpose !== 'title'), [metrics]);
+  const lastMetric = useMemo(() => metrics.findLast(metric => !metric.purpose), [metrics]);
   const budgetStatus = useMemo(() => presentContextBudget(controller.config, session.frame, lastMetric),
     [controller.config, controller.dataRevision, session.frame, lastMetric]);
   const nativeCursor = Boolean((stdout as NodeJS.WriteStream).isTTY);
@@ -234,11 +239,20 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
     setNotice(locale() === 'zh' ? '插件草稿 · 请审核后按 Enter 发送' : 'Addon draft · Review before pressing Enter to send');
     return true;
   });
+  const sideActive = btw.isOpen && followChat && !addons.visible && !addons.pending && !deleteTarget
+    && !controller.approvals.pending && !controller.questions.pending;
+  const sideDocked = sideActive && available.width >= 90;
+  const sideWidth = sideDocked ? Math.min(64, Math.floor(available.width * 0.41)) : available.width;
+  const sideLeft = available.x + available.width - sideWidth;
+  const dockWidth = sideDocked ? available.width - sideWidth - 1 : null;
   const headerSpace = addons.space('header');
   const mainSpace = preferencesOpen ? addons.space('settings') : addons.space('chat') + addons.space('composer') + addons.space('statusBar');
   const hasNotice = Boolean(noticeText);
-  const geometryFor = useCallback((columns?: number) => screenGeometry({columns:size.columns,rows:size.rows-headerSpace-mainSpace},
-    hasNotice, busy, config.uiMaxWidth, columns, config), [size.columns, size.rows, headerSpace, mainSpace, hasNotice, busy, config]);
+  const geometryFor = useCallback((columns?: number) => {
+    const base = screenGeometry({columns:size.columns,rows:size.rows-headerSpace-mainSpace},
+      hasNotice, busy, dockWidth ?? config.uiMaxWidth, columns, config);
+    return dockWidth ? { ...base, x: available.x } : base;
+  }, [size.columns, size.rows, headerSpace, mainSpace, hasNotice, busy, config, dockWidth, available.x]);
   const automatic = useMemo(() => geometryFor(), [geometryFor]);
   const canDock = automatic.sidebarWidth > 0;
   const sidebarTarget = sidebarHidden ? 0 : automatic.sidebarWidth;
@@ -250,6 +264,8 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   const drawerColumns = Math.min(geometry.width, 32, Math.max(24, Math.round(geometry.width * 0.6)));
   const drawerWidth = Math.round(drawerColumns * useTween(Number(drawer), animated && canDrawSidebar, 200));
   const drawerVisible = canDrawSidebar && (drawer || drawerWidth > 0);
+  const sideFocused = sideActive && sideFocus && !drawerVisible;
+  const sideVisible = sideDocked || sideFocused;
   useEffect(() => { if (canDock && drawerOpen) setDrawerOpen(false); }, [canDock, drawerOpen]);
   const paneLimit = preferencesOpen ? 88 : sessionList ? 96 : detail?.kind === 'text' && detail.wide ? Infinity : 116;
   const paneWidth = followChat ? geometry.composerWidth : Math.min(geometry.mainWidth, paneLimit);
@@ -526,6 +542,17 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
 
   async function submit(text: string): Promise<void> {
     setNotice('');
+    if (text.trim() === 'btw' || /^\/btw(?:\s|$)/.test(text)) {
+      const question = text.trim() === 'btw' ? '' : text.slice(4).trim();
+      if (!question && btw.isOpen && sideVisible) { btw.close(); return; }
+      btw.open();
+      setDrawerOpen(false);
+      pickPanel('chat');
+      setSideFocus(true);
+      if (question === 'clear') btw.clear();
+      else if (question) void btw.ask(question).catch(error => setNotice(tr('错误：{0}', terminalText(String(error)))));
+      return;
+    }
     controller.lastError = null;
     if (!text.startsWith('/')) { controller.submit(text); pickPanel('chat'); return; }
     if (addons.submit(text)) return;
@@ -610,7 +637,7 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
     }
     void submit(value).then(() => {
       if (!fromComposer) return;
-      setHistory(previous => [...previous, { sessionId: session.id, text: value }].slice(-100));
+      if (!/^\/btw\s/.test(value)) setHistory(previous => [...previous, { sessionId: session.id, text: value }].slice(-100));
       setHistoryIndex(-1);
       if (commandEditor !== null) setCommandEditor(previous => previous === input ? null : previous);
       else setEditor(previous => previous === input ? emptyEditor : previous);
@@ -1089,6 +1116,7 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   }
 
   function toggleCommands(): void {
+    setSideFocus(false);
     if (commandEditor !== null) setCommandEditor(null);
     else if (commandOpen) setDismissedInput(input);
     else {
@@ -1124,6 +1152,7 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   usePaste(text => {
     if (deleteTarget || approval.open) return;
     if (questions.open) { questions.input(text,{}); return; }
+    if (sideFocused) { side.current?.input(text, {}); return; }
     if (addons.visible || addons.pending || addons.layoutFocus) { addons.input(text,{}); return; }
     if (settingEdit?.kind === 'text') { editSetting(text, {}); return; }
     if (preferencesOpen) return;
@@ -1134,6 +1163,11 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   });
   useInput((text, key) => {
     if (key.eventType === 'release') return;
+    if (sideActive && !drawerVisible && key.tab && (sideFocused || !selectedCompletion)) {
+      if (key.eventType !== 'repeat') setSideFocus(!sideFocused);
+      return;
+    }
+    if (sideFocused) { side.current?.input(text, key); return; }
     if (key.ctrl && text === 'c') { if (busy) controller.interrupt(); else if (addons.pending) addons.input(text,key); else exit(); return; }
     if (approval.open) { approval.input(text, key); return; }
     if (questions.open) { questions.input(text,key); return; }
@@ -1276,6 +1310,10 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
     if (addons.visible || addons.layoutFocus) { addons.wheel(event.direction*config.uiScrollLines); return; }
     if (settingEdit?.kind === 'choice') { moveChoice(event.direction); return; }
     if (drawerVisible || deleteTarget || settingEdit) return;
+    if (sideVisible && event.x >= sideLeft && event.x < sideLeft + sideWidth) {
+      side.current?.scroll(event.direction * config.uiScrollLines * (event.ctrl ? 3 : 1));
+      return;
+    }
     if (event.x < mainX || event.x >= mainX + layout.mainWidth) return;
     const menuY = layout.composerY - layout.menuCount - layout.menuHintRows - layout.menuBorder;
     const menuX = layout.composerLeft + menuOffset;
@@ -1341,6 +1379,7 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   const onCommands = useHandler(toggleCommands);
   const onSubmit = useHandler(send);
   const onLocate = useHandler((row:number, column:number) => {
+    setSideFocus(false);
     setListFocused(false);
     setHistoryIndex(-1);
     const target = editorLayout.rows[row];
@@ -1399,10 +1438,10 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
           ? <Welcome width={bodyWidth} rows={viewRows} onCommand={navigate} /> : view}
       </>}
     </Box>;
-  const composer = <MemoComposer key={'composer:' + themeKey} editor={editorLayout} layout={layout} native={nativeCursor} animated={animated} focused={inputFocused && !drawerVisible && !deleteTarget && !modalOpen && !addons.layoutFocus}
+  const composer = <MemoComposer key={'composer:' + themeKey} editor={editorLayout} layout={layout} native={nativeCursor} animated={animated} focused={inputFocused && !sideFocused && !drawerVisible && !deleteTarget && !modalOpen && !addons.layoutFocus}
         empty={!input.text} canSubmit={Boolean(input.text.trim())} busy={busy && !input.text.startsWith('/')}
         hint={inputPosition || tr('Alt+Enter 换行')} commandOpen={commandOpen} onCommands={onCommands} onSubmit={onSubmit} onLocate={onLocate} />;
-  const statusBar = <MemoFooter key={'footer:' + themeKey} layout={layout} panel={panel} metadata={footer} shortcut={tr('Ctrl+B 侧栏')} jobs={background.count}
+  const statusBar = <MemoFooter key={'footer:' + themeKey} layout={layout} panel={panel} metadata={footer} shortcut={sideActive && !sideDocked ? tr('Tab 侧聊') : tr('Ctrl+B 侧栏')} jobs={background.count}
         commandOpen={commandOpen} onPanel={onPanel} onCommands={onCommands} onNew={onNew} />;
   const main = <Box width={layout.mainWidth} height={sidebarHeight} flexDirection="column" flexShrink={0} overflow="hidden">
     {addons.region(preferencesOpen ? 'settings' : 'chat', layout.mainWidth)}
@@ -1446,7 +1485,7 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
     <TerminalMotion.Provider value={animated}>
       <Box flexDirection="column" width={layout.columns} height={available.height} paddingLeft={layout.x} paddingRight={layout.columns - layout.width - layout.x}
         overflow="hidden">
-        {custom ? custom({header,sidebar:layout.sidebarWidth > 0 ? sidebar(automatic.sidebarWidth, layout.sidebarWidth,true) : null,
+        {sideFocused && !sideDocked ? null : custom ? custom({header,sidebar:layout.sidebarWidth > 0 ? sidebar(automatic.sidebarWidth, layout.sidebarWidth,true) : null,
           main, chat:chatPane, composer, statusBar}) : <>
         {addons.region('header',layout.width)}
         {header}
@@ -1492,6 +1531,11 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
           </MouseRegions.Provider>}
         </Box>
         </>}
+        {btw.isOpen && <Box position="absolute" top={0} left={sideLeft} width={sideWidth} height={available.height} overflow="hidden">
+          <BtwSidebar key={session.id} ref={side} btw={btw} session={session} events={conversationEvents} progress={controller.progress.get(session.id)}
+            live={live} summary={controller.liveSummary.get(session.id)} width={sideWidth} height={available.height} visible={sideVisible} focused={sideFocused} focus={setSideFocus}
+            userName={userName} assistantName={assistantName} language={themeKey} />
+        </Box>}
         {addons.visible && !approval.open && !questions.open && <MouseRegions.Provider value={regions}>
           <Box position="absolute" left={layout.x} top={0} width={layout.width} height={available.height} overflow="hidden">{addons.dialog}</Box>
         </MouseRegions.Provider>}
