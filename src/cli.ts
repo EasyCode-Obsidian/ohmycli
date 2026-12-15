@@ -1,0 +1,407 @@
+#!/usr/bin/env node
+import { parseArgs } from 'node:util';
+import { resolve } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { stdin, stdout, stderr } from 'node:process';
+import { adjustInputCeiling, apiEndpoint, configSchema, endpointVariable, loadConfig, providerDefaults, providerSchema, saveWorkspaceSettings, switchedProviderDefaults, workspaceSettings, type Config } from './config.js';
+import { permissionMode, savePermissions } from './permissions/policy.js';
+import { textApprover } from './permissions/approvals.js';
+import { ModelInterfaces, configuredApiKey, withModelInterface, type ModelSettings } from './model-interfaces.js';
+import { Store } from './store.js';
+import type { BackgroundTasks } from './background.js';
+import { acquireWorkspaceLock } from './lock.js';
+import { HarnessError, type BackgroundJob } from './types.js';
+import { VERSION } from './version.js';
+import { locale, setLanguage, tr } from './i18n.js';
+import { buildPrompt } from './prompts.js';
+import { redactSecrets, terminalText } from './security.js';
+import { budgetBounds, parseCompressionThreshold, parseTokenAmount, planContextBudget, presentContextBudget } from './budget.js';
+import { sessionEfficiency } from './metrics.js';
+import { speedLabel } from './ui/speed.js';
+import type { DisplayLine } from './ui/display.js';
+import { parseScope, scopeLabels, scopePaths, stateDirectory } from './scopes.js';
+import type { Extensions } from './extensions.js';
+
+const help = () => `ohmycli ${VERSION} — ${tr('持久记忆与按需组装的工作上下文')}
+
+${tr('用法：')}
+  ohmycli                                      ${tr('打开终端界面')}
+  ohmycli setup [-C path]                      ${tr('设置工作区提供商和权限')}
+  ohmycli start [--session id]                  ${tr('打开终端界面（别名：tui）')}
+  ohmycli init [--workspace path]               ${tr('初始化工作区配置和存储')}
+  ohmycli resume [id|--last]                    ${tr('在终端界面中继续已保存的会话')}
+  ohmycli exec "task" [--session id] [--model name]  ${tr('在界面外执行任务（别名：run）')}
+  ohmycli chat [--session id] [--provider responses|chat|claude|gemini] [--model name]
+  ohmycli continue --session id
+  ohmycli sessions
+  ohmycli jobs [job-id] [--session id]
+  ohmycli inspect --session id
+  ohmycli stats --session id
+  ohmycli tools
+  ohmycli doctor
+  ohmycli prompt
+  ohmycli config [set key value]
+  ohmycli budget [minimum maximum]  ${tr('（示例：budget 64k 96k）')}
+  ohmycli config set modelContextTokens 256k  ${tr('（null 恢复到 128k）')}
+  ohmycli config set compressionThreshold 80%  ${tr('（或 80k）')}
+  ohmycli archive|restore|export --session id
+  ohmycli scope
+
+${tr('选项：')}
+  -C, --workspace path  ${tr('工作区根目录（默认当前目录）')}
+  --lang auto|zh|en     ${tr('界面语言（默认跟随系统）')}
+  --scope project|user  ${tr('会话存储位置或配置范围')}
+  --provider name       ${tr('responses、chat、claude 或 gemini')}
+  --model name          ${tr('接口支持的模型（或 OHMYCLI_MODEL）')}
+  --base-url url        ${tr('所选协议的基础地址')}
+  --permission-mode mode  ${tr('standard（默认）、readonly、full-access')}
+  --no-stream           ${tr('关闭流式输出')}
+  --all                 ${tr('包含已归档会话')}
+  -V, --version         ${tr('显示版本号')}
+  -h, --help            ${tr('显示帮助')}
+
+${tr('聊天命令：')}
+  /help /state /context /metrics /stats /instructions /continue /exit
+  /jobs [job-id]             ${tr('列出后台任务或查看其输出')}
+  /stop <job-id>             ${tr('停止后台任务')}
+  /scope                     ${tr('查看会话存储位置')}
+  /checkpoint [reason]       ${tr('手动开启新阶段')}
+  /replace <id> <new text>   ${tr('替换用户原始指令')}
+
+${tr('在终端界面按 Ctrl+T 或输入 /settings 打开设置。')}
+${tr('在「设置 → 存储与扩展」管理技能包、指令包和 MCP。')}
+${tr('使用 /models 管理模型接口与密钥。')}
+${tr('标准模式下，写入、命令及外部工具需要审批。无交互终端时拒绝未经授权的操作。')}
+${tr('配置：.ohmycli/config.json。接口：.ohmycli/model-interfaces.json。')}
+${tr('查看本地会话和用量统计无需密钥。')}
+`;
+
+async function main(): Promise<void> {
+  const parsed = parseArgs({ allowPositionals: true, options: {
+    workspace: { type: 'string', short: 'C' }, scope: { type: 'string' }, session: { type: 'string' }, provider: { type: 'string' }, model: { type: 'string' },
+    'base-url': { type: 'string' }, 'no-stream': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    'permission-mode': { type: 'string' }, lang: { type: 'string' },
+    all: { type: 'boolean' }, last: { type: 'boolean' }, version: { type: 'boolean', short: 'V' },
+  } });
+  const requested = parsed.positionals[0] ?? 'tui';
+  let command = requested === 'start' ? 'tui' : requested === 'exec' ? 'run' : requested;
+  if (parsed.values.version) { stdout.write(VERSION + '\n'); return; }
+  const language = parsed.values.lang || process.env.OHMYCLI_LANGUAGE || 'auto';
+  if (language !== 'auto' && language !== 'zh' && language !== 'en') throw new HarnessError('INVALID_LANGUAGE', '--lang: auto | zh | en');
+  setLanguage(language);
+  if (parsed.values.help || command === 'help') {
+    try { setLanguage(loadConfig(resolve(parsed.values.workspace ?? process.cwd()), parsed.values.lang ? { language } : {}).language); }
+    catch { setLanguage(language); }
+    stdout.write(help()); return;
+  }
+  if (!['setup', 'init', 'tui', 'resume', 'chat', 'run', 'continue', 'sessions', 'jobs', 'inspect', 'stats', 'tools', 'doctor', 'prompt', 'config', 'budget',
+    'archive', 'restore', 'export', 'scope'].includes(command)) throw new HarnessError('UNKNOWN_COMMAND', tr('未知命令：{0}。请使用 --help。', command));
+  let sessionId = parsed.values.session;
+  if (command === 'resume') {
+    const id = parsed.positionals[1];
+    if (parsed.positionals.length > 2 || id && sessionId || parsed.values.last && (id || sessionId)) {
+      throw new HarnessError('INVALID_COMMAND', tr('用法：ohmycli resume [会话 ID | --last]'));
+    }
+    sessionId = id ?? sessionId;
+  } else if (parsed.values.last) throw new HarnessError('INVALID_COMMAND', tr('--last 用于 ohmycli resume。'));
+  const paths = scopePaths(resolve(parsed.values.workspace ?? process.cwd()));
+  const root = paths.workspace;
+  const explicitScope = parsed.values.scope === undefined ? undefined : parseScope(parsed.values.scope);
+  if (command === 'setup' && explicitScope === 'user') throw new HarnessError('INVALID_SCOPE', tr('setup 仅保存到当前工作区，使用 -C 指定目录。'));
+  const overrides: Record<string, unknown> = {};
+  if (parsed.values.lang) overrides.language = parsed.values.lang;
+  if (parsed.values.provider) overrides.provider = parsed.values.provider;
+  if (parsed.values.model) overrides.model = parsed.values.model;
+  if (parsed.values['base-url']) overrides.baseURL = parsed.values['base-url'];
+  if (parsed.values['no-stream']) overrides.stream = false;
+  if (parsed.values['permission-mode']) overrides.permissionMode = permissionMode.parse(parsed.values['permission-mode']);
+  const configured = explicitScope ? undefined : loadConfig(root, overrides, paths.user);
+  if (configured) setLanguage(configured.language);
+  const scope = explicitScope ?? configured!.storageScope;
+  if (command === 'scope') {
+    stdout.write(terminalText(tr('{0}  {1}\n项目级  {2}\n用户级  {3}\n', scopeLabels()[scope], stateDirectory(paths, scope), paths.project, paths.userData)));
+    return;
+  }
+  let store = new Store(root, { scope, userDirectory: paths.user });
+  const settingsDirectory = paths[explicitScope ?? 'project'];
+  let extensions: Extensions | undefined;
+  let unlock: (() => void) | undefined;
+  try {
+    if (command === 'sessions') { stdout.write(JSON.stringify(store.sessions(parsed.values.all), null, 2) + '\n'); return; }
+    if (command === 'jobs') {
+      const { BackgroundTasks } = await import('./background.js');
+      writeJobs(new BackgroundTasks(store), parsed.positionals[1], parsed.values.session);
+      return;
+    }
+    if (command === 'stats') {
+      if (!parsed.values.session) throw new HarnessError('SESSION_REQUIRED', tr('请提供 --session 参数。'));
+      store.getSession(parsed.values.session);
+      stdout.write(JSON.stringify(sessionEfficiency(store.metrics(parsed.values.session)), null, 2) + '\n');
+      return;
+    }
+    if (command === 'inspect') {
+      if (!parsed.values.session) throw new HarnessError('SESSION_REQUIRED', tr('请提供 --session 参数。'));
+      const session = store.getSession(parsed.values.session);
+      stdout.write(redactSecrets(JSON.stringify({ id: session.id, title: session.title, status: session.status, promptVersion: session.promptVersion, state: session.state, instructions: session.instructions, memories: store.memories(session.id), working: session.working, epoch: session.frame.epoch, metrics: store.metrics(session.id), runs: store.runs(session.id), changes: store.changes(session.id) }, null, 2)) + '\n');
+      return;
+    }
+    unlock = acquireWorkspaceLock(paths.project);
+    let legacyConfig = configured ?? loadConfig(root, overrides, paths.user);
+    setLanguage(legacyConfig.language);
+    const interfaces = new ModelInterfaces(paths.project);
+    const selectedOverrides = (): Partial<ModelSettings> => {
+      const explicitProvider = parsed.values.provider || process.env.OHMYCLI_PROVIDER;
+      const protocol = explicitProvider ? legacyConfig.provider : interfaces.active?.provider ?? legacyConfig.provider;
+      const address = parsed.values['base-url'] || endpointVariable(protocol);
+      return {
+        ...(explicitProvider ? { provider: protocol } : {}),
+        ...(parsed.values.model || process.env.OHMYCLI_MODEL ? { model: legacyConfig.model } : {}),
+        ...(address ? { baseURL: address } : {}),
+      };
+    };
+    const requiresKey = (config: Config) => apiEndpoint(config.baseURL).hostname === apiEndpoint(providerDefaults[config.provider].baseURL).hostname;
+    const needsSetup = () => {
+      const initial = withModelInterface(legacyConfig, interfaces.active, selectedOverrides());
+      return !initial.model || (requiresKey(initial) && !configuredApiKey(initial, paths, interfaces.authentication(initial)));
+    };
+    if (command === 'setup' || (command === 'tui' && stdin.isTTY && stdout.isTTY && needsSetup())) {
+      const { runSetup } = await import('./setup.js');
+      if (!await runSetup(paths, legacyConfig, interfaces)) return;
+      legacyConfig = loadConfig(root, overrides, paths.user);
+      command = 'tui';
+    }
+    const activeInterface = interfaces.active;
+    const modelOverrides = selectedOverrides();
+    const config = withModelInterface(legacyConfig, activeInterface, modelOverrides);
+    if (command === 'budget') {
+      const range = parsed.positionals.slice(1);
+      if (range.length) {
+        if (range.length !== 2) throw new HarnessError('INVALID_BUDGET', tr('用法：budget 64k 96k'));
+        const settings = { minContextTokens: parseTokenAmount(range[0]!), maxContextTokens: parseTokenAmount(range[1]!), contextBudgetMode: 'adaptive' };
+        const updated = configSchema.parse({ ...config, ...settings });
+        budgetBounds(updated);
+        saveWorkspaceSettings(settingsDirectory, settings);
+        stdout.write(JSON.stringify({ ...planContextBudget(updated, { required: 0, evidence: 0 }), maxRunInputTokens: updated.maxRunInputTokens }, null, 2) + '\n');
+      } else stdout.write(JSON.stringify({ ...planContextBudget(config, { required: 0, evidence: 0 }), maxRunInputTokens: config.maxRunInputTokens }, null, 2) + '\n');
+      return;
+    }
+    if (command === 'prompt') {
+      const { InstructionPacks } = await import('./instruction-packs.js');
+      const prompt = buildPrompt('', new InstructionPacks(paths).compose());
+      stdout.write(`Prompt ${prompt.version}\nSHA-256 ${prompt.hash}\n\n${prompt.text}\n`);
+      return;
+    }
+    if (command === 'doctor') {
+      const auth = interfaces.authentication(config);
+      const credentialConfigured = Boolean(configuredApiKey(config, paths, auth));
+      stdout.write(JSON.stringify({ version: VERSION, node: process.version, workspace: root, database: 'ready', storageScope: store.scope,
+        dataDirectory: store.directory, language: config.language, locale: locale(), provider: config.provider, permissionMode: config.permissionMode,
+        model: config.model || tr('（未配置）'), baseURL: config.baseURL, modelInterface: auth ? activeInterface?.name : undefined,
+        credentialConfigured, tty: Boolean(stdin.isTTY), next: !config.model || requiresKey(config) && !credentialConfigured
+          ? tr('请运行 ohmycli setup 配置接口、模型和密钥') : tr('可以开始交互式对话') }, null, 2) + '\n'); return;
+    }
+    if (command === 'config') {
+      const settings = workspaceSettings(config);
+      if (parsed.positionals[1] === 'set') {
+        const key = parsed.positionals[2]; const raw = parsed.positionals.slice(3).join(' ');
+        if (!key || !raw || !Object.hasOwn(settings, key) && key !== 'reasoningEffort') throw new HarnessError('INVALID_CONFIG', tr('用法：config set <配置项> <值>'));
+        let value: unknown; try { value = JSON.parse(raw); } catch { value = raw; }
+        if (key === 'compressionThreshold' && typeof value === 'string') value = parseCompressionThreshold(value);
+        if (typeof value === 'string' && ['modelContextTokens', 'maxContextTokens', 'minContextTokens', 'softContextTokens',
+          'workingSetTokens', 'contextReserveTokens', 'maxOutputTokens', 'maxRunInputTokens'].includes(key)) value = parseTokenAmount(value);
+        const defaults = key === 'provider' ? switchedProviderDefaults(config.provider, providerSchema.parse(value)) : {};
+        const changes = adjustInputCeiling(config, { ...defaults, [key]: value });
+        const updated = configSchema.parse({ ...config, ...changes });
+        apiEndpoint(updated.baseURL);
+        budgetBounds(updated);
+        if (key === 'permissionMode' && explicitScope !== 'user') {
+          savePermissions(paths, updated.permissionMode);
+        } else if (explicitScope !== 'user' && activeInterface && (key === 'provider' || key === 'model' || key === 'baseURL')) {
+          interfaces.save({ ...activeInterface, baseURL: updated.baseURL, [key]: updated[key] }, activeInterface.id, false, next => budgetBounds(withModelInterface(legacyConfig, next)));
+        } else saveWorkspaceSettings(settingsDirectory, { ...changes, [key]: updated[key as keyof Config] });
+        stdout.write(tr('已更新 {0}\n', key));
+      } else stdout.write(JSON.stringify(settings, null, 2) + '\n');
+      return;
+    }
+    if (['archive', 'restore', 'export'].includes(command)) {
+      if (!parsed.values.session) throw new HarnessError('SESSION_REQUIRED', tr('请提供 --session 参数。'));
+      const session = store.getSession(parsed.values.session);
+      if (command === 'archive' || command === 'restore') { session.archived = command === 'archive'; if (session.archived) store.cancelQueue(session.id); }
+      if (command === 'export') {
+        const { AgentController } = await import('./controller.js');
+        const controller = new AgentController(store, legacyConfig, () => ({ identity: session.providerIdentity, kind: config.provider, generate: async () => { throw new Error('Export does not call a model'); } }), session.id, { interfaces, modelOverrides });
+        stdout.write(controller.exportSession() + '\n'); await controller.close();
+      } else { store.saveSession(session); stdout.write(`${command}: ${session.id}\n`); }
+      return;
+    }
+    if (command === 'init') {
+      saveWorkspaceSettings(settingsDirectory, legacyConfig, true);
+      stdout.write(tr('已初始化 {0}\n运行 ohmycli 开始对话。可在「设置」中管理模型接口。\n', root));
+      return;
+    }
+    const { Extensions: RuntimeExtensions } = await import('./extensions.js');
+    const runtimeExtensions = extensions = new RuntimeExtensions(paths);
+    if (command === 'tools') {
+      const [{ ToolRegistry }, { Workspace }, { TokenCounter }, { BackgroundTasks }] = await Promise.all([
+        import('./tools.js'), import('./workspace.js'), import('./tokens.js'), import('./background.js'),
+      ]);
+      // Schema inspection does not create a model session.
+      const session = { id: 'schema-only' } as import('./types.js').Session;
+      stdout.write(JSON.stringify(new ToolRegistry(store, new Workspace(root, store), session, new TokenCounter(config.encoding), config,
+        new BackgroundTasks(store), runtimeExtensions).definitions(), null, 2) + '\n');
+      return;
+    }
+    if ((command === 'chat' || command === 'tui' || command === 'resume') && !stdin.isTTY) throw new HarnessError('TTY_REQUIRED', tr('交互式对话需要终端，脚本中请使用 ohmycli exec "任务"。'));
+    if (command === 'tui' || command === 'resume') {
+      const [{ AgentController }, { launchTerminal }] = await Promise.all([import('./controller.js'), import('./ui/app.js')]);
+      let terminalConfig = legacyConfig;
+      if (command === 'resume' && !sessionId) {
+        const { providerIdentity } = await import('./provider.js');
+        sessionId = store.latestSessionId(providerIdentity(config, interfaces.authentication(config)?.id));
+        if (!sessionId) throw new HarnessError('SESSION_NOT_FOUND', tr('当前接口在此工作区没有可继续的会话。运行 ohmycli 开始新对话。'));
+      }
+      for (;;) {
+        const controller = new AgentController(store, terminalConfig, undefined, sessionId, { interfaces, modelOverrides, extensions: runtimeExtensions });
+        let next: Store | undefined;
+        try {
+          await launchTerminal(controller, target => { next = new Store(root, { scope: target, userDirectory: paths.user }); });
+          if (!next) return;
+          store.close();
+          store = next;
+          next = undefined;
+          terminalConfig = loadConfig(root, overrides, paths.user);
+          sessionId = undefined;
+        } finally { next?.close(); }
+      }
+    }
+    if (command === 'run' && !parsed.positionals.slice(1).join(' ').trim()) throw new HarnessError('EMPTY_INPUT', tr('请在 run 后提供引号包围的任务。'));
+    const [{ createProvider }, { Harness }, { BackgroundTasks }] = await Promise.all([import('./provider.js'), import('./harness.js'), import('./background.js')]);
+    const auth = interfaces.authentication(config);
+    const provider = createProvider(config, configuredApiKey(config, paths, auth), auth?.id);
+    if (command === 'continue' && !parsed.values.session) throw new HarnessError('SESSION_REQUIRED', tr('请提供 --session 参数。'));
+    store.recoverRuns();
+    store.recoverBackgroundJobs();
+    const session = parsed.values.session ? store.getSession(parsed.values.session) : store.createSession(provider.identity);
+    const background = new BackgroundTasks(store, (job, outputOnly) => {
+      if (!outputOnly && command !== 'chat') stderr.write(`[background] ${job.id} ${job.status}${job.exitCode === null ? '' : ` (${job.exitCode})`}\n`);
+    });
+    let chatInput: ReturnType<typeof createInterface> | undefined;
+    const approve = stdin.isTTY && stderr.isTTY ? textApprover(async (prompt, signal) => {
+      const reader = chatInput ?? createInterface({ input: stdin, output: stderr });
+      try { return await reader.question(prompt, signal ? { signal } : {}); }
+      finally { if (!chatInput) reader.close(); }
+    }) : async () => {
+      stderr.write(tr('\n[PERMISSION_DENIED] 当前没有交互终端，已拒绝需要审批的操作。请在终端中运行或使用 ohmycli setup 管理权限。\n'));
+      return 'deny' as const;
+    };
+    const harness = new Harness(store, config, provider, session, background, runtimeExtensions, approve);
+    stderr.write(tr('会话 {0}\n工作区 {1}\n存储 {2}\n接口 {3} · 模型 {4}\n', session.id, root, scopeLabels()[store.scope], config.provider, config.model));
+    let active: AbortController | null = null;
+    const interrupt = (): void => {
+      if (active) active.abort(new Error(tr('用户已中断，会话已保存。')));
+      else if (command !== 'chat') { process.exitCode = 130; void background.close(); }
+    };
+    process.on('SIGINT', interrupt);
+    const run = async (text: string | null): Promise<void> => {
+      active = new AbortController();
+      try {
+        await harness.run(text, {
+          signal: active.signal,
+          onText: value => stdout.write(value),
+          onTool: (name, ok) => stderr.write(`\n[${ok ? 'ok' : 'check'}] ${name}\n`),
+          onMetrics: metric => {
+            const trace = metric.contextBreakdown?.assembly;
+            const mode = trace ? ` · ${trace.strategy}/${trace.phase}` : '';
+            const cache = metric.reported && metric.cacheReadReported !== false ? metric.cachedTokens : tr('未返回');
+            const writes = metric.reported && metric.cacheWriteReported !== false ? tr(' · 缓存写入 {0}', metric.cacheWriteTokens) : tr(' · 缓存写入未返回');
+            stderr.write(tr('\n[上下文] ~{0} tokens{1} · 输入 {2} · 缓存读取 {3}{4} · {5}s\n', metric.estimatedInputTokens, mode, metric.reported ? metric.inputTokens : tr('未返回'), cache, writes, (metric.durationMs / 1000).toFixed(2)));
+          },
+        });
+        const stats = sessionEfficiency(store.metrics(session.id));
+        if (stats.latestRun) stderr.write(tr('[本轮] {0} · [平均] {1}\n', speedLabel(stats.latestRun), speedLabel({ ttfsMs: stats.meanTtfsMs, tps: stats.meanTps })));
+        stdout.write('\n');
+      } finally { active = null; }
+    };
+    try {
+      if (command === 'run' || command === 'continue') {
+        await run(command === 'run' ? parsed.positionals.slice(1).join(' ') : null);
+        if (background.count) {
+          stderr.write(tr('等待 {0} 个后台任务完成，Ctrl+C 停止。\n', background.count));
+          await background.waitForAll();
+        }
+        return;
+      }
+      if (!stdin.isTTY) throw new HarnessError('TTY_REQUIRED', tr('交互式对话需要终端，脚本中请使用 ohmycli run "任务"。'));
+      const [{ backgroundDetailLines, backgroundLines, contextLines, efficiencyLines, instructionLines, requestLines, taskStateLines },
+        { blank, lines, number, properties }, { openWindowTitle }] = await Promise.all([
+        import('./ui/panels.js'), import('./ui/display.js'), import('./ui/window-title.js'),
+      ]);
+      const write = (rows: DisplayLine[]): void => { stdout.write(rows.map(row => row.text.trimEnd()).join('\n') + '\n'); };
+      const jobDetails = (job: BackgroundJob, width: number): DisplayLine[] => {
+        const title = store.sessions(true).find(session => session.id === job.sessionId)?.title || job.sessionId;
+        return [...lines(job.label, width), ...backgroundDetailLines(job, background, title, width, Date.now(), Infinity)];
+      };
+      const rl = chatInput = createInterface({ input: stdin, output: stdout });
+      const windowTitle = openWindowTitle(root);
+      rl.on('SIGINT', () => { if (active) interrupt(); else rl.close(); });
+      stdout.write(tr('输入任务；/help 查看命令，/exit 退出。\n'));
+      try {
+        while (true) {
+          windowTitle.update(session.title);
+          const input = (await rl.question('\nohmycli> ')).trim();
+          if (!input) continue;
+          if (input === '/exit') break;
+          try {
+            const width = stdout.columns || 80;
+            if (input === '/help') stdout.write(help());
+            else if (input === '/state') write(taskStateLines(session.state, width));
+            else if (input === '/instructions') write(instructionLines(session.instructions, width));
+            else if (input === '/scope') stdout.write(terminalText(`${scopeLabels()[store.scope]}  ${store.directory}\n`));
+            else if (input === '/stats') {
+              const metrics = store.metrics(session.id);
+              write(efficiencyLines({ metrics, efficiency: sessionEfficiency(metrics) }, width));
+            } else if (input === '/metrics') write(requestLines(store.metrics(session.id), width));
+            else if (/^\/jobs(?:\s|$)/.test(input)) {
+              const id = input.slice(5).trim();
+              write(id ? jobDetails(background.get(id), width)
+                : backgroundLines(background.list(), background.count, store.sessions(true), width, -1, Date.now()));
+            } else if (input.startsWith('/stop ')) write(jobDetails(background.stop(input.slice(6).trim()), width));
+            else if (input === '/context') {
+              const context = harness.context.prepare(session, harness.tools.definitions());
+              const snapshot = { ...session, frame: { ...session.frame, snapshot: context.request.snapshot } };
+              write([...contextLines(snapshot, presentContextBudget(config, session.frame), undefined, width), blank, ...properties([
+                [tr('完整历史估算'), number(context.fullHistoryEstimate)], [tr('阶段内消息'), String(session.frame.items.length)],
+              ], width, 'context:history')]);
+            } else if (input.startsWith('/checkpoint')) { harness.checkpoint(input.slice(11).trim() || 'User requested checkpoint'); stdout.write(tr('已切换到阶段 {0}。\n', session.frame.epoch)); }
+            else if (input.startsWith('/replace ')) {
+              const match = /^\/replace\s+(\S+)\s+([\s\S]+)$/.exec(input);
+              if (!match) throw new HarnessError('INVALID_COMMAND', tr('用法：/replace <指令 ID> <新内容>'));
+              harness.replaceInstruction(match[1]!, match[2]!);
+              stdout.write(tr('指令已更新；/continue 继续执行。\n'));
+            } else if (input === '/continue') await run(null);
+            else if (input.startsWith('/')) throw new HarnessError('UNKNOWN_COMMAND', tr('未知命令，请使用 /help。'));
+            else await run(input);
+          } catch (error) { stderr.write(`\n${formatError(error)}\n`); }
+        }
+      } finally { rl.close(); windowTitle.restore(); }
+    } finally {
+      try { await background.close(); }
+      finally { process.off('SIGINT', interrupt); }
+    }
+  } finally {
+    try { await extensions?.close(); }
+    finally { try { store.close(); } finally { unlock?.(); } }
+  }
+}
+
+function writeJobs(background: BackgroundTasks, id?: string, sessionId?: string): void {
+  if (!id) { stdout.write(JSON.stringify(background.list(sessionId), null, 2) + '\n'); return; }
+  const job = background.get(id, sessionId);
+  stdout.write(JSON.stringify({ ...job, stdout: background.output(job, 'stdout', 2000), stderr: background.output(job, 'stderr', 2000) }, null, 2) + '\n');
+}
+
+function formatError(error: unknown): string {
+  return redactSecrets(error instanceof HarnessError ? `[${error.code}] ${error.message}` : error instanceof Error ? error.message : String(error));
+}
+
+main().catch(error => { stderr.write(formatError(error) + '\n'); process.exitCode = 1; });

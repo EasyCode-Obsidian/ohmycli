@@ -1,0 +1,31 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {fixture} from './helpers.js';
+
+test('complete encoded preload supplies unchanged reads, never changed bytes, pages or missing evidence',async t=>{
+ const f=fixture();t.after(()=>f.close());
+ const nl=String.fromCharCode(13,10);
+ const text='early clue'+nl+('waiting for worker'+nl).repeat(500)+'final correction: 287';
+ const file=f.harness.workspace.write('trace.log',text,null);
+ f.harness.context.primeFiles('Inspect trace.log');
+ f.harness.context.prepare(f.session,f.harness.tools.definitions());
+ const args={path:'trace.log',start_line:null,end_line:null,offset:null,limit:20000};
+ const read=await f.harness.tools.execute('file_read',args),data=JSON.parse(read.inline).data;
+ assert.equal(data.unchanged,true);assert.equal(data.content,undefined);
+ assert.equal(JSON.parse(read.full).data.content,text);
+ assert.equal(f.store.getArtifact(f.session.id,data.contentFrom.artifactId).text,text);
+ assert.ok(f.harness.tokens.count(read.inline)<250);
+ const page=await f.harness.tools.execute('file_read',{...args,start_line:2,end_line:4});
+ assert.equal(JSON.parse(page.inline).data.unchanged,undefined);
+ const notice=f.session.frame.items.find(i=>i.kind==='notice'&&i.text.startsWith('Harness file evidence'));
+ assert.ok(notice?.kind==='notice');
+ const saved=notice.text,at=saved.indexOf(String.fromCharCode(10)),entries=JSON.parse(saved.slice(at+1));
+ entries[0].runs[0][0]='wrong bytes';notice.text=saved.slice(0,at+1)+JSON.stringify(entries);
+ assert.equal(JSON.parse((await f.harness.tools.execute('file_read',args)).inline).data.unchanged,undefined);
+ notice.text=saved;
+ f.harness.workspace.write('trace.log',text+' external correction',file.hash);
+ assert.equal(JSON.parse((await f.harness.tools.execute('file_read',args)).inline).data.unchanged,undefined);
+ f.harness.workspace.write('trace.log',text,f.harness.workspace.read('trace.log').hash);
+ f.session.frame.items=[];
+ assert.equal(JSON.parse((await f.harness.tools.execute('file_read',args)).inline).data.unchanged,undefined);
+});
