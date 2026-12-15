@@ -97,7 +97,18 @@ Suppose you combine updates from several teams into a report every Friday. Refin
 ohmycli exec "Combine engineering.md and operations.md into a weekly report. Group items under Delivered, Pending confirmation, and Next week. Flag conflicting dates separately." --permission-mode readonly
 ```
 
-You can use the same workflow with different models. Manage connections with `/models`, turn more involved workflows into skills, or connect external tools through MCP. By default, file edits, shell commands, and external tool calls require your approval.
+You can use the same workflow with different models. Manage connections with `/models`, turn more involved workflows into skills, or connect external tools through MCP. By default, file edits, shell commands, and custom external tool calls require your approval.
+
+### Web search and deeper research
+
+Configure a model that supports tool calls and ask directly. You don't need a separate search key, MCP configuration, or a server of your own. For example:
+
+- “Check the latest stable GitHub CLI release and its publication date. Cite the official link.”
+- “Do deep research on the admission policies of two museums. Cross-check English and Chinese sources and flag uncertainties.”
+
+The client queries the official Parallel and Exa MCP endpoints rather than scraping search engine results pages. Standard searches use Parallel first, with Exa as a fallback. Research queries use both indexes in parallel, deduplicate URLs and prioritize reading original pages from different hosts. The model can search again, find passages and cite sources. Time-sensitive searches skip the local result cache. Tool details distinguish index snippets from source excerpts and retrieval times. Archived evidence holds additional results.
+
+Keyless services can throttle requests or become unavailable. Retrieval time is not publication time, and even an original page may be outdated. Failed origin checks are flagged rather than counting index snippets as live reads. Sign-in walls, JavaScript-only content and direct PDF parsing are not supported by the page reader.
 
 ### See where the tokens go on each turn
 
@@ -272,11 +283,13 @@ Switching modes clears remembered approvals. Enabling full access requires a sec
 
 | Mode | Behavior |
 | --- | --- |
-| `standard` (default) | Requires approval for file edits, shell commands, and external tool calls. In non-interactive runs, actions without approval are denied. |
+| `standard` (default) | Requires approval for file edits, shell commands, and custom external tool calls. In non-interactive runs, actions without approval are denied. |
 | `readonly` | Allows reading files but blocks edits to working files, shell commands, and external tool calls. Sessions are still saved locally. |
 | `full-access` | Automatically approves all available tool actions. Use only in trusted environments. |
 
-The approval system is **not an operating system sandbox**. Commands run as your current system user. Even in read-only mode, your prompts and relevant file contents may be sent to the model provider you configured.
+**Web search is on by default and disabled in `readonly` mode.** In standard mode, detected web and time-sensitive requests do not require a separate approval. Model-generated search terms go to Parallel or Exa, and the client may contact public HTTPS sources directly. Keep sensitive information out of search terms. Turn it off under `/settings` → Tools or run `ohmycli config set webSearch false`. Use `true` to re-enable it.
+
+The approval system is **not an operating system sandbox**. Disabling built-in search does not block network access by model connections, custom tools or approved commands. Commands run as your current system user. Even in read-only mode, your prompts and relevant file contents may be sent to the model provider you configured.
 
 **Don't commit or share `.ohmycli/`.** By default, this directory lives in your workspace and contains model connections, credentials, permissions, and session history. Keys in `credentials.env` are encoded, not encrypted. If you use Git, add `.ohmycli/` to the workspace's `.gitignore`.
 

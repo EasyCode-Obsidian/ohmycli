@@ -62,6 +62,7 @@ export const configSchema = z.object({
   permissionMode: permissionMode.default('standard'),
   strictTools: z.boolean().default(true),
   lazyTools: z.boolean().default(true),
+  webSearch: z.boolean().default(true),
   preloadFiles: z.boolean().default(true),
   contextAssembly: z.enum(['classic', 'hybrid']).default('hybrid'),
   promptCacheKey: z.boolean().default(true),

@@ -71,7 +71,8 @@ ${tr('聊天命令：')}
 ${tr('在终端界面按 Ctrl+T 或输入 /settings 打开设置。')}
 ${tr('在「设置 → 存储与扩展」管理技能包、指令包和 MCP。')}
 ${tr('使用 /models 管理模型接口与密钥。')}
-${tr('标准模式下，写入、命令及外部工具需要审批。无交互终端时拒绝未经授权的操作。')}
+${tr('标准模式下，写入、命令和自定义外部工具需要审批。无交互终端时拒绝未经授权的操作。')}
+${tr('联网搜索默认开启：查询词会发送给 Parallel 或 Exa，并可能访问公开来源。可在 /settings 中关闭。')}
 ${tr('配置：.ohmycli/config.json。接口：.ohmycli/model-interfaces.json。')}
 ${tr('查看本地会话和用量统计无需密钥。')}
 `;
@@ -246,7 +247,7 @@ async function main(): Promise<void> {
         import('./tools.js'), import('./workspace.js'), import('./tokens.js'), import('./background.js'),
       ]);
       // Schema inspection does not create a model session.
-      const session = { id: 'schema-only' } as import('./types.js').Session;
+      const session = Store.blankSession('schema-only');
       stdout.write(JSON.stringify(new ToolRegistry(store, new Workspace(root, store), session, new TokenCounter(config.encoding), config,
         new BackgroundTasks(store), runtimeExtensions).definitions(), null, 2) + '\n');
       return;

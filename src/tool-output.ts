@@ -180,6 +180,15 @@ export function toolOutput(name: string, result: Result, artifactId: string, tok
   const data = object(result.data);
   const envelope = (value: Result, truncated = false): Result => ({ ...result, data: value, artifactId, ...(truncated ? { truncated: true } : {}) });
   let view: Result = { ...result, artifactId };
+  if (name === 'web_search' && data && Array.isArray(data.sources)) {
+    const sources = data.sources as Result[];
+    const visible = sources.slice(0, data.mode === 'research' ? 8 : 6).map(source => {
+      if (source.origin) return { ...source, snippet: undefined };
+      return { ...source, snippet: prefix(String(source.snippet ?? ''), 260) };
+    });
+    view = envelope({ ...data, sources: visible, ...(visible.length < sources.length
+      ? { remaining: sources.length - visible.length, next: 'Use artifact_read for remaining index results.' } : {}) });
+  }
   let applyInput: Result | null = null;
   // Search coverage is always freshly computed. Only its optional full source
   // can reference an unchanged complete source notice still in this frame.

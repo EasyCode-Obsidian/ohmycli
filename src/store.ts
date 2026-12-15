@@ -93,13 +93,16 @@ export class Store {
       throw error;
     }
   }
-  createSession(identity: string): Session {
-    const session: Session = {
+  static blankSession(identity: string): Session {
+    return {
       id: newId('session'), createdAt: now(), providerIdentity: identity,
       title: '新会话', archived: false, status: 'idle', promptVersion: '', guidance: [],
       state: { phase: 'start', focus: '', handoff: '', plan: [], openQuestions: [] }, instructions: [], working: [],
       frame: { epoch: 0, snapshot: '', items: [], checkpointRequested: false, checkpointReason: '', seenInvalidations: [] },
     };
+  }
+  createSession(identity: string): Session {
+    const session = Store.blankSession(identity);
     this.saveSession(session);
     return session;
   }

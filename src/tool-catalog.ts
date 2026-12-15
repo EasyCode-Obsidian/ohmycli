@@ -25,12 +25,17 @@ function applySchema(tool: ToolDefinition, compactPlan: boolean, rangeEdits: boo
   return { ...tool, parameters };
 }
 
-function loaderSchema(tool: ToolDefinition, enabled: Set<string>, available: Map<string, ToolDefinition>): ToolDefinition[] {
+export function loaderParameters(tool: ToolDefinition, include: (name: string) => boolean) {
   const parameters = structuredClone(tool.parameters);
   const { names } = parameters.properties as { names: { items: { enum: string[] }; maxItems: number } };
-  names.items.enum = names.items.enum.filter(name => !enabled.has(name) && available.has(name));
-  if (!names.items.enum.length) return [];
+  names.items.enum = names.items.enum.filter(include);
   names.maxItems = names.items.enum.length;
+  return names.maxItems ? parameters : null;
+}
+
+function loaderSchema(tool: ToolDefinition, enabled: Set<string>, available: Map<string, ToolDefinition>): ToolDefinition[] {
+  const parameters = loaderParameters(tool, name => !enabled.has(name) && available.has(name));
+  if (!parameters) return [];
   return [{ ...tool, description: 'Enable only tools listed here that are not yet available. Tools already present in this request can be called directly, including across checkpoints. Batch loading with independent reads.', parameters }];
 }
 

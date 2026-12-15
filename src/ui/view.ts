@@ -26,6 +26,7 @@ const toolTitles = localized((): Record<string, string> => ({
   changes_list: tr('查看改动'), change_read: tr('检查差异'), change_undo: tr('撤销改动'), git_status: tr('检查 Git 状态'), git_diff: tr('检查 Git 差异'),
   command_run: tr('运行'), background_start: tr('后台运行'), background_list: tr('查看后台任务'), background_status: tr('查看任务状态'),
   background_stop: tr('停止后台任务'), tools_enable: tr('启用工具'),
+  web_search: tr('联网搜索'), web_open: tr('阅读原文'),
   skill_list: tr('查看 Skill'), skill_read: tr('读取 Skill'), mcp_tools: tr('查看 MCP 工具'), mcp_call: tr('调用 MCP 工具'),
 }));
 
@@ -45,12 +46,14 @@ export function toolSummary(name: string, input: string | Record<string, unknown
   const args = typeof input === 'string' ? object(parseJson(input)) ?? {} : input;
   let target = typeof args.path === 'string' ? args.path : '';
   if (typeof args.query === 'string') target = args.query;
+  if (name === 'web_open' && typeof args.url === 'string') target = args.url;
   if (name === 'skill_read' && typeof args.name === 'string') target = [args.name, target].filter(Boolean).join(' / ');
   if ((name === 'mcp_tools' || name === 'mcp_call') && typeof args.server === 'string') {
     target = typeof args.tool === 'string' ? `${args.server} / ${args.tool}` : args.server;
   }
   if (name === 'command_run' || name === 'background_start') target = commandTarget(args);
-  const title = Object.hasOwn(toolTitles(), name) ? toolTitles()[name] : name;
+  const title = name === 'web_search' && args.mode === 'research' ? tr('深度调研')
+    : Object.hasOwn(toolTitles(), name) ? toolTitles()[name] : name;
   return truncateCells(oneLine(`${title} ${target}`), 72);
 }
 
@@ -105,7 +108,10 @@ function messageToolLines(tools: MessageTool[], width: number, expanded: boolean
       rows.push(...toolCard(label, value, width, key, { ...(call ? { args: call.arguments } : {}), pending }));
     } else {
       const status: [string, Tone] = pending ? [tr('等待结果'), 'muted'] : toolStatus(envelope, ok) ?? [tr('已返回'), 'muted'];
-      rows.push(...toolSummaryLines(label, status, width, key, compact, toolErrorSummary(envelope?.error, data)));
+      const hint = name === 'web_search' && Array.isArray(data?.sources)
+        ? tr('{0} 个来源 · {1} 篇原文', data.sourceCount ?? data.sources.length, data.originCount ?? 0)
+        : toolErrorSummary(envelope?.error, data);
+      rows.push(...toolSummaryLines(label, status, width, key, compact, hint));
     }
   }
   flushReads();

@@ -1,9 +1,11 @@
+import { webIntent } from './web/policy.js';
+
 export type TaskProfile = 'dialogue' | 'reading' | 'workspace';
 
 export const documentPath = /\.(?:md|markdown|txt|csv|tsv)$/i;
 export const tablePath = /\.(?:csv|tsv)$/i;
 const readableSource = /^\.(?:[cm]?[jt]sx?|py|java|go|rs|cs|rb|kt|cpp|c|h)$/i;
-const lightweightTools = new Set(['tools_enable', 'file_read', 'file_search', 'directory_list', 'artifact_read', 'memory_search', 'history_read', 'git_status', 'git_diff']);
+const lightweightTools = new Set(['tools_enable', 'file_read', 'file_search', 'directory_list', 'artifact_read', 'memory_search', 'history_read', 'git_status', 'git_diff', 'web_search', 'web_open']);
 
 export function isLightweight(profile: TaskProfile | undefined, tools: string[] | undefined): boolean {
   return (profile === 'dialogue' || profile === 'reading') && !!tools?.every(name => lightweightTools.has(name));
@@ -56,6 +58,8 @@ export function taskProfile(text: string, fallback: TaskProfile = 'workspace'): 
     if (!operations.test(action) && !/修改|编辑|实现|更新|删除|添加|改成|写入|创建|\b(?:change|update|edit|add|delete|implement|create)\b/i.test(action)) return 'reading';
   }
   if (operations.test(query)) return 'workspace';
+  const intent = webIntent(query);
+  if (intent && intent !== 'off' && !paths.some(path => readableSource.test(path) || documentPath.test(path))) return 'dialogue';
   if (paths.length) return paths.every(path => documentPath.test(path)) && (readAction.test(query) || namedReading.test(query)) ? 'reading' : 'workspace';
   if (/文件|附件|资料库|\b(?:code|files?|folder|directory|attachments?)\b|[\\/]|\b[a-z]+_[a-z]+\b/i.test(query)) return 'workspace';
   if (/更新|修改|定位|排查|测试|\b(?:update|modify|change|investigate|verify|trace)\b/i.test(query)) return 'workspace';

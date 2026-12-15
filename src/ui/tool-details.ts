@@ -15,6 +15,9 @@ const fieldLabels = localized((): Record<string, string> => ({
   taskState: tr('任务状态'), focus: tr('目标'), handoff: tr('交接说明'), phase: tr('阶段'), plan: tr('计划'), openQuestions: tr('待确认事项'),
   expectedHash: tr('预期版本'), oldText: tr('原文本'), newText: tr('新文本'), caseSensitive: tr('区分大小写'),
   server: tr('服务'), tool: tr('工具'), scope: tr('范围'), nextCursor: tr('下一页游标'), inputSchema: tr('参数格式'),
+  engine: tr('搜索服务'), sources: tr('参考来源'), title: tr('标题'), publishedAt: tr('发布时间'), snippet: tr('索引摘要'),
+  searchedAt: tr('搜索时间'), checkedAt: tr('原站读取时间'), origin: tr('原站正文'), url: tr('网址'), cached: tr('缓存复用'),
+  warnings: tr('注意事项'), unavailable: tr('原站不可用'), additionalQueries: tr('补充查询'), originCount: tr('原文数量'), sourceCount: tr('来源数量'),
   error: tr('错误'), code: tr('错误码'), message: tr('说明'), issues: tr('问题'), excerpt: tr('摘录'), data: tr('结果'), ok: tr('成功'),
 }));
 const bodyLabels = localized(() => ({ content: tr('内容'), text: tr('内容'), diff: tr('差异'), patch: tr('补丁'), stdout: tr('标准输出'), stderr: tr('标准错误') } as const));
@@ -172,6 +175,9 @@ export function toolErrorSummary(value: unknown, data?: unknown): string {
 
 export function toolStatus(envelope: ReturnType<typeof toolEnvelope>, ok = envelope?.ok): [string, Tone] | undefined {
   if (ok === false) return failureStatus().get(String(object(envelope?.error)?.code ?? '')) ?? [tr('失败'), 'error'];
+  const data = object(envelope?.data);
+  if (ok && data?.cached && (data.searchedAt || data.checkedAt)) return [tr('缓存复用'), 'muted'];
+  if (ok && data?.searchedAt && Array.isArray(data.warnings) && data.warnings.length) return [tr('部分结果'), 'warning'];
   return statusFor(object(envelope?.data)?.status) ?? (ok === true ? [tr('已完成'), 'success'] : undefined);
 }
 

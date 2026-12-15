@@ -110,7 +110,7 @@ export async function setupWorkspace(paths: ScopePaths, config: Config, interfac
   const select = (label: string, values: readonly string[], initial?: string) => choose(label, values.map(value => ({ value, label: value })), initial);
   const permissions = async (): Promise<PermissionMode> => {
     const mode = permissionMode.parse(await choose(tr('权限模式'), [
-      { value: 'standard', label: tr('标准 · 修改、命令和外部操作需要审批') },
+      { value: 'standard', label: tr('标准 · 修改、命令和自定义工具需要审批') },
       { value: 'readonly', label: tr('只读 · 禁止修改和外部操作') },
       { value: 'full-access', label: tr('完全访问 · 自动批准所有可用工具') },
     ], readPermissions(paths)?.mode ?? 'standard'));
@@ -195,6 +195,7 @@ export async function setupWorkspace(paths: ScopePaths, config: Config, interfac
       } else if (step === 4) {
         print(tr('\n04 / 05   权限'));
         mode = await permissions();
+        if (mode !== 'readonly') print(tr('联网搜索默认开启：查询词会发送给 Parallel 或 Exa，并可能访问公开来源。可在 /settings 中关闭。'));
       } else {
         print(tr('\n05 / 05   检查并保存\n{0} · {1} · {2}\n{3}\n权限：{4}', name || model, provider, model, baseURL, mode));
         const selected = configSchema.parse(connection());

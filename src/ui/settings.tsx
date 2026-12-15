@@ -60,7 +60,7 @@ export const scopeOptions = localized(() => storageScopes.map(value => ({ value,
 
 function permissionSetting(label: string): ValueSetting {
   return { key: 'permissionMode', label, kind: 'choice', hint: tr('切换后清空已记住的授权规则。'), choices: [
-    { value: 'standard', label: tr('标准审批'), detail: tr('写文件、运行命令、外部调用前询问') },
+    { value: 'standard', label: tr('标准审批'), detail: tr('写文件、运行命令、调用自定义工具前询问') },
     { value: 'readonly', label: tr('只读'), detail: tr('禁止文件变更、命令和外部工具') },
     { value: 'full-access', label: tr('完全访问'), detail: tr('不再询问，仅用于可信工作区') },
   ] };
@@ -143,6 +143,7 @@ const groups = localized((): { label: string; settings: Setting[] }[] => [
     { key: 'strictTools', label: tr('严格工具参数'), kind: 'switch' },
     { key: 'lazyTools', label: tr('工具按需加载'), kind: 'switch' },
     { key: 'preloadFiles', label: tr('预读相关文件'), kind: 'switch' },
+    { key: 'webSearch', label: tr('联网搜索（Parallel / Exa）'), kind: 'switch' },
   ] },
   { label: tr('后台任务'), settings: [
     { key: 'backgroundTimeoutMs', label: tr('默认任务超时'), kind: 'seconds', hint: tr('单位为秒，范围 0.1–86400。新启动的后台任务使用此值。') },
@@ -168,6 +169,7 @@ const legacyKey = new Set<SettingKey>(['provider', 'model', 'baseURL', 'apiKeyEn
 export function settingGroups(interfaceName: string | undefined, config: EditableSettings) {
   return groups().map(group => ({ ...group, settings: group.settings.filter(setting => {
     if (setting.kind === 'navigate') return setting.key !== 'clearApprovals' || config.permissionMode === 'standard';
+    if (setting.key === 'webSearch') return config.permissionMode !== 'readonly';
     if (interfaceName && legacyKey.has(setting.key)) return false;
     if (setting.key === 'promptCacheKey' || setting.key === 'promptCacheScope') return config.provider === 'chat' || config.provider === 'responses';
     if (setting.key === 'chatStreamUsage') return config.provider === 'chat';

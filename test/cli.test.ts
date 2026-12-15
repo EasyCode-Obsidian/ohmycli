@@ -32,7 +32,8 @@ test('CLI help, init and schema inspection work without a model key', async t =>
   assert.match((await invoke(['init'], f.root)).stdout, /已初始化/);
   await assert.rejects(invoke(['init'], f.root));
   const schemas = JSON.parse((await invoke(['tools'], f.root)).stdout) as Array<{ name: string; parameters: Record<string, unknown> }>;
-  assert.equal(schemas.length, 38);
+  assert.equal(schemas.length, 40);
+  assert.deepEqual(schemas.filter(schema => schema.name.startsWith('web_')).map(schema => schema.name), ['web_search', 'web_open']);
   assert.ok(schemas.some(s => s.name === 'file_edit'));
   assert.ok(schemas.some(s => s.name === 'command_run'));
   const checkObjects = (value: unknown): void => {
@@ -49,6 +50,8 @@ test('CLI help, init and schema inspection work without a model key', async t =>
     ['background_start', 'background_list', 'background_status', 'background_stop']);
   writeFileSync(join(f.store.directory, 'config.json'), JSON.stringify({ profile: 'reviewer', allowCommands: false }));
   assert.deepEqual(JSON.parse((await invoke(['tools'], f.root)).stdout), schemas);
+  await invoke(['config', 'set', 'webSearch', 'false'], f.root);
+  assert.doesNotMatch((await invoke(['tools'], f.root)).stdout, /web_search|web_open/);
   assert.ok(!('profile' in JSON.parse((await invoke(['config'], f.root)).stdout)));
 });
 

@@ -22,7 +22,7 @@ export type EditableSettings = Pick<Config, 'language' | 'storageScope' | 'uiAni
   'chatStreamUsage' | 'chatTokenLimit' | 'strictTools' | 'promptCacheKey' | 'promptCacheScope' | 'promptCacheBreakpoints' |
   'minContextTokens' | 'maxContextTokens' | 'modelContextTokens' | 'maxOutputTokens' | 'maxRunInputTokens' | 'contextBudgetMode' |
   'softContextTokens' | 'contextReserveTokens' | 'workingSetTokens' | 'autoCompact' | 'compressionThreshold' |
-  'lazyTools' | 'preloadFiles' | 'contextAssembly' | 'backgroundTimeoutMs' | 'permissionMode' | 'promptCacheTTL' |
+  'lazyTools' | 'webSearch' | 'preloadFiles' | 'contextAssembly' | 'backgroundTimeoutMs' | 'permissionMode' | 'promptCacheTTL' |
   'uiChatWidth' | 'uiExpandedWidth' | 'uiProseWidth' | 'uiEditorRows' | 'uiRememberSidebar' | 'uiSidebarHidden'>;
 
 const providerOptions = ['provider', 'baseURL', 'model', 'apiKeyEnv', 'stream', 'requestTimeoutMs', 'maxOutputTokens'] as const;
