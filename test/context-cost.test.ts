@@ -156,6 +156,15 @@ test('simple requested aggregates scan every row and sum decimals without floati
   assert.notEqual(materialRegion('sales.csv', text, 'sales.csv SUM(amount) WHERE region=East AND status=paid')?.selection.kind, 'aggregate');
 });
 
+test('filtered TSV sums handle a UTF-8 BOM, Chinese headers and a final CRLF', () => {
+  const text = '\uFEFF地区\t金额\r\n华东\t12.30\r\n华北\t999.99\r\n华东\t-0.05\r\n';
+  const result = materialRegion('orders.tsv', text, '根据 orders.tsv，计算 SUM(金额) WHERE 地区=华东');
+  assert.deepEqual(result?.selection, {
+    kind: 'aggregate', complete: true, dataRows: 3, count: 2,
+    column: '地区', value: '华东', field: '金额', sum: '12.25'
+  });
+});
+
 test('refunds.csv: scan 10,000 rows locally and send the aggregate, not the ledger', async context => {
   const sample = fixture([reply('ok')], { permissionMode: 'readonly' });
   context.after(() => sample.close());
