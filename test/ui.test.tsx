@@ -80,6 +80,27 @@ test('chat groups an answer across tools and reveals request details only on dem
   assert.equal(sample.provider.requests.length, 3);
 });
 
+test('terminal /goal runs without the workspace toggle, shows checked progress and keeps review JSON private', async context => {
+  const review = (met: boolean) => reply(JSON.stringify({ status: met ? 'complete' : 'continue',
+    checks: [{ criterion: '检查附件', met, evidence: met ? '三份' : '未确认' }], reason: met ? '均已确认' : '缺少附件数量' }));
+  const sample = fixture([reply('初稿'), review(false), reply('三份附件'), review(true), reply('附件清单')], { uiAnimations: false });
+  const controller = new AgentController(sample.store, sample.config, () => sample.provider, sample.session.id);
+  const app = render(<TerminalApp controller={controller} dimensions={{ columns: 108, rows: 36 }} />);
+  context.after(async () => { app.unmount(); app.cleanup(); await controller.close(); sample.close(); });
+  Object.defineProperty(app.stdout, 'columns', { value: 108, configurable: true });
+  app.stdout.emit('resize');
+  await tick();
+  app.stdin.write('/goal 整理附件数量'); await tick(); app.stdin.write('\r'); await tick();
+  await controller.waitForIdle(); await tick();
+  assert.equal(controller.config.persistentReasoning, false);
+  assert.equal(controller.session().goal?.status, 'completed');
+  assert.match(app.lastFrame()!, /验收未通过[\s\S]*缺少附件数量[\s\S]*三份附件[\s\S]*目标验收通过/);
+  assert.doesNotMatch(app.lastFrame()!, /"criterion"|"checks"/);
+  app.stdin.write('/goal status'); await tick(); app.stdin.write('\r'); await tick();
+  assert.match(app.lastFrame()!, /目标状态[\s\S]*已完成[\s\S]*检查附件[\s\S]*均已确认/);
+  assert.equal(sample.provider.requests.length, 5);
+});
+
 test('chat aligns both roles on the left and separates each nickname from the message once', () => {
   const details = { compact: true, timestamp: new Date().setHours(19, 25), userName: '小舟' };
   for (const [role, name] of [['user', '› 小舟'], ['assistant', '◆ 助手']] as const) {

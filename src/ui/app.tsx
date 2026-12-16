@@ -7,6 +7,8 @@ import type { CommandStream } from '../command.js';
 import { parseTokenAmount, presentContextBudget } from '../budget.js';
 import { sessionEfficiency } from '../metrics.js';
 import { switchedProviderDefaults } from '../config.js';
+import { activeModes, modeCommand } from '../model-modes.js';
+import { goalLabel, goalReport, parseGoal, resumable } from '../goals.js';
 import type { ModelInterface } from '../model-interfaces.js';
 import { packageFormats } from '../packages.js';
 import { terminalText } from '../security.js';
@@ -324,7 +326,7 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   const commandOpen = !skillMention && menuItems.length > 0;
   const progress = controller.progress.get(controller.activeId ?? session.id);
   const savedInterruption = !progress && (session.status === 'interrupted' || session.status === 'failed');
-  const canResume = savedInterruption || progress?.phase === 'interrupted' || progress?.phase === 'error';
+  const canResume = resumable(session.goal) || savedInterruption || progress?.phase === 'interrupted' || progress?.phase === 'error';
   const roomyMessages = geometry.rows >= 24 && !screenReader;
   const assistantName = config.uiAssistantName;
   const userName = config.uiUserName;
@@ -560,6 +562,20 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
     const argument = parts.join(' ');
     if (command === '/stats') show(tr('会话效率统计'), width => efficiencyLines(data, width));
     else if (command === '/help') pickPanel('help');
+    else if (command === '/goal') {
+      const request = parseGoal(text.trimStart().slice(5));
+      if (request.action === 'status') show(tr('目标状态'), width => lines(goalReport(controller.session()), width));
+      else {
+        controller.goal(request);
+        pickPanel('chat');
+        if (request.action === 'pause' || request.action === 'stop') setNotice(goalLabel(controller.session().goal!));
+      }
+    }
+    else if (command === '/speed' || command === '/persistent') {
+      const { changes, notice } = modeCommand(config, command, argument);
+      if (changes) controller.updateSettings(changes);
+      setNotice(notice);
+    }
     else if (command === '/scope') {
       if (argument) switchScope(parseScope(argument));
       else show(tr('会话存储'), width => [
@@ -1351,9 +1367,13 @@ export function TerminalApp({ controller, dimensions, onScopeChange, onTitleChan
   const inputPosition = editorLayout.totalRows > editorLayout.rows.length
     ? tr('{0}/{1} 行', editorLayout.firstRow + editorLayout.cursorRow + 1, editorLayout.totalRows) : '';
   const permissionLabel = { standard: tr('标准审批'), readonly: tr('只读'), 'full-access': tr('完全访问') }[config.permissionMode];
+  const modes = activeModes(config);
+  const goalStatus = session.goal && (session.goal.status === 'running' || resumable(session.goal)) ? goalLabel(session.goal) : '';
   const footer = useMemo(() => [layout.composerControls ? '' : inputPosition, permissionLabel,
+    goalStatus || (modes.persistentReasoning ? modes.persistentBackend === 'native' ? tr('GPT 原生') : tr('持久推理') : ''),
+    modes.speedMode === 'auto' ? '' : modes.speedMode === 'fast' ? 'Fast' : 'Ultrafast',
     layout.width >= 34 ? scopeLabels()[controller.store.scope] : '', oneLine(config.model)].filter(Boolean),
-    [layout.composerControls, inputPosition, permissionLabel, layout.width, controller.store.scope, config.model, config.language]);
+    [layout.composerControls, inputPosition, permissionLabel, layout.width, controller.store.scope, config.model, config.language, modes.speedMode, modes.persistentReasoning, modes.persistentBackend, goalStatus]);
   const preferenceBack = interfacesOpen ? backFromInterfaces : extensionsOpen ? backFromExtensions : () => openPanel('chat');
   const settingsBackWidth = modelDraft && toolbarRows || preferenceHeadingRows && bodyWidth >= 21 ? 0 : bodyWidth >= 6 ? 6 : 0;
   const preferenceHelp = settingsOpen ? tr('←→ 分类   ↑↓ 选择   Enter 修改') : extensionsOpen

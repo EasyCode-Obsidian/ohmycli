@@ -21,6 +21,7 @@ export const providerDefaults = {
   gemini: { baseURL: 'https://generativelanguage.googleapis.com/v1beta', apiKeyEnv: 'GEMINI_API_KEY' },
 } as const;
 export const providerSchema = z.enum(providerKinds);
+export const speedModes = ['auto', 'fast', 'ultrafast'] as const;
 export const defaultModelContextTokens = 128_000;
 const defaultWorkingTarget = 64_000;
 const compressionThreshold = z.union([
@@ -71,6 +72,10 @@ export const configSchema = z.object({
   promptCacheTTL: z.enum(['5m', '1h']).default('5m'),
   streamRetries: z.number().int().min(0).max(3).default(1),
   chatStreamUsage: z.boolean().default(true),
+  speedMode: z.enum(speedModes).default('auto'),
+  persistentReasoning: z.boolean().default(false),
+  persistentBackend: z.enum(['cli', 'native']).default('cli'),
+  claudeAdaptiveThinking: z.boolean().default(false),
   reasoningEffort: z.string().optional(),
   uiAnimations: z.boolean().default(true),
   uiCompactMessages: z.boolean().default(true),
@@ -122,7 +127,7 @@ export function expandSetting(value: string): string {
 }
 
 function resolveVariables(settings: Record<string, unknown>) {
-  for (const key of ['baseURL', 'model', 'provider', 'modelContextTokens', 'compressionThreshold', 'promptCacheBreakpoints', 'promptCacheTTL']) {
+  for (const key of ['baseURL', 'model', 'provider', 'modelContextTokens', 'compressionThreshold', 'promptCacheBreakpoints', 'promptCacheTTL', 'speedMode', 'reasoningEffort']) {
     const source = settings[key];
     if (typeof source !== 'string') continue;
     const value = expandSetting(source);
@@ -168,6 +173,8 @@ export function loadConfig(root: string, overrides: Record<string, unknown> = {}
   if (process.env.OHMYCLI_PERMISSION_MODE) env.permissionMode = process.env.OHMYCLI_PERMISSION_MODE;
   if (process.env.OHMYCLI_CACHE_MODE) env.promptCacheBreakpoints = process.env.OHMYCLI_CACHE_MODE;
   if (process.env.OHMYCLI_CACHE_TTL) env.promptCacheTTL = process.env.OHMYCLI_CACHE_TTL;
+  if (process.env.OHMYCLI_SPEED) env.speedMode = process.env.OHMYCLI_SPEED;
+  if (process.env.OHMYCLI_PERSISTENT_REASONING) env.persistentReasoning = z.stringbool().parse(process.env.OHMYCLI_PERSISTENT_REASONING);
 
   let settings: Record<string, unknown> = {};
   for (const layer of [user, file, { ...env, allowCommands: true, ...overrides }]) {

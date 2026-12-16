@@ -103,6 +103,11 @@ try {
     Copy-Item -LiteralPath (Join-Path $stage $filename) -Destination $bundle
     tar -xf $bundle -C $portable
     $package = Join-Path $portable 'package'
+    foreach ($entry in 'sdk/dist/index.js', 'sdk/dist/worker.js', 'ui/dist/index.js', 'ui/dist/jsx-runtime.js') {
+        if (!(Test-Path -LiteralPath (Join-Path $package "packages/$entry") -PathType Leaf)) {
+            throw "Missing addon runtime in ohmycli.tgz: packages/$entry"
+        }
+    }
     if ([IO.Directory]::EnumerateFiles($package, '*.node', 'AllDirectories') | Select-Object -First 1) {
         throw 'Native dependencies require a separate package per target.'
     }

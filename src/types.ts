@@ -18,7 +18,14 @@ export interface Usage {
   cacheWriteBreakdown?: { '5m': number; '1h': number };
   cacheWriteTokens: number;
 }
+export interface InferenceMode {
+  speed?: 'fast' | 'ultrafast';
+  served?: string | null;
+  deadline?: string | null;
+}
+export type ReasoningDeadline = JsonObject & { type: 'reasoning_deadline'; id: string; reason: 'activated' | 'turn_start' | 'updated'; deadline: string };
 export interface ModelReply {
+  inference?: InferenceMode;
   text: string;
   reasoningSummary?: string;
   calls: ToolCall[];
@@ -68,6 +75,7 @@ export interface WorkingEntry {
   stale: boolean;
 }
 export interface Frame {
+  reasoningDeadline?: ReasoningDeadline;
   epoch: number;
   snapshot: string;
   items: TurnItem[];
@@ -84,7 +92,24 @@ export interface Frame {
   /** Rules already appended to this phase; changes are new high-priority messages. */
   guidanceVersions?: Record<string, string>;
 }
+export interface GoalCheck { criterion: string; met: boolean; evidence: string }
+export interface GoalState {
+  mode: 'goal' | 'persistent';
+  status: 'running' | 'paused' | 'blocked' | 'completed' | 'stopped';
+  instructionIds: string[];
+  deadline: string;
+  steps: number;
+  reviews: number;
+  checks: GoalCheck[];
+  reason: string;
+  evidence: string[];
+  tracksPlan?: boolean;
+  pendingReview?: number;
+  lastAttempts: string[];
+  stagnant: number;
+}
 export interface Session {
+  goal?: GoalState;
   id: string;
   title: string;
   titleState?: { mode: 'automatic'; instructionCount: number; focusHash: string };
@@ -109,6 +134,8 @@ export interface Artifact {
 }
 export interface ToolDefinition { name: string; description: string; parameters: JsonObject }
 export interface ContextRequest {
+  purpose?: 'review';
+  reasoningDeadline?: ReasoningDeadline;
   system: string;
   snapshot: string;
   items: TurnItem[];
@@ -127,10 +154,11 @@ export interface TurnSpeed {
 }
 
 export interface Metrics extends Usage {
+  inference?: InferenceMode;
   runId?: string;
   turnSpeed?: TurnSpeed;
   requestedTools?: number;
-  purpose?: 'title' | 'btw';
+  purpose?: 'title' | 'btw' | 'review';
   estimatedCost?: number | null;
   contextBreakdown?: ContextBreakdown;
   sessionId: string;
@@ -202,6 +230,7 @@ export interface BackgroundJob {
 export interface FileSnapshot { path: string; beforeArtifact: string | null; afterArtifact: string | null; beforeHash: string | null; afterHash: string | null }
 export interface ChangeSet { id: string; sessionId: string; operation: string; files: FileSnapshot[]; createdAt: string; status: 'pending' | 'applied' | 'undone' | 'failed' | 'unchanged'; undoOf: string | null }
 export type RunEvent =
+  | { type: 'review'; sessionId: string }
   | { type: 'status'; sessionId: string; status: SessionStatus; message: string }
   | { type: 'user'; sessionId: string; text: string }
   | { type: 'model_start'; sessionId: string; round: number; context: ContextBreakdown }

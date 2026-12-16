@@ -2,7 +2,6 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {fixture} from './helpers.js';
 import {createRequire} from 'node:module';
-import {join} from 'node:path';
 
 test('CommonJS JSON dependency uses current bytes, rules and existing one-hop evidence budget',t=>{
  const f=fixture();t.after(()=>f.close());
@@ -11,7 +10,7 @@ test('CommonJS JSON dependency uses current bytes, rules and existing one-hop ev
  w.write('entry.cjs','const options = require("./config");\nmodule.exports = options;\n',null);
  w.write('config/index.json','{"numeric":false,"label":"中文😀"}\n',null);
  w.write('config/AGENTS.md','Preserve the label field.',null);
- assert.equal(createRequire(join(f.root,'entry.cjs')).resolve('./config'),join(f.root,'config/index.json'));
+ assert.equal(createRequire(w.path('entry.cjs')).resolve('./config'),w.path('config/index.json'));
  const preload=()=>{
   f.harness.context.primeFiles('Inspect entry.cjs');
   const request=f.harness.context.prepare(f.session,f.harness.tools.definitions()).request;

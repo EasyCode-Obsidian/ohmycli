@@ -57,6 +57,97 @@ test('Responses keeps encrypted reasoning, phase and tool IDs on replay without 
   assert.deepEqual(input, responsesInput(next));
 });
 
+test('Responses sends native persistent reasoning and replays hosted clock items without invoking them locally', async context => {
+  const now = new Date().toISOString();
+  const deadline = new Date(Date.now() + 60_000).toISOString();
+  const clock = [
+    { type: 'configuration_update', id: 'conf_1', reasoning: { experimental: { persistent: { deadline: '24h' } } } },
+    { type: 'reasoning_deadline', id: 'rd_1', reason: 'activated', deadline },
+    { type: 'current_time_reminder', id: 'time_1', current_time: now },
+    { type: 'clock_call', id: 'cc_1', call_id: 'clock_1' },
+    { type: 'clock_call_output', id: 'co_1', call_id: 'clock_1', output: now },
+  ];
+  const endpoint = await server((body, result) => {
+    const followUp = (body.input as JsonObject[]).some(item => item.type === 'function_call_output');
+    const output = followUp ? [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] }]
+      : [...clock, { type: 'function_call', id: 'fc_1', name: 'file_read', arguments: '{}', call_id: 'local_1' }];
+    const response = { status: 'completed', output, service_tier: 'ultrafast' };
+    if (body.stream) sse(result, [{ type: 'response.completed', response }]);
+    else json(result, response);
+  });
+  context.after(() => endpoint.close());
+  for (const stream of [true, false]) {
+    const config = configSchema.parse({ model: 'alias', baseURL: endpoint.url, stream, speedMode: 'ultrafast', persistentReasoning: true, persistentBackend: 'native', reasoningEffort: 'max' });
+    const provider = new OpenAIProvider(config, 'fixture');
+    const first = await provider.generate(request);
+    assert.deepEqual(first.calls.map(call => call.id), ['local_1']);
+    assert.deepEqual(first.inference, { speed: 'ultrafast', served: 'ultrafast', deadline });
+    const next: ContextRequest = { ...request, items: [...request.items, { kind: 'assistant', reply: first }, { kind: 'tool', callId: 'local_1', text: 'result' }] };
+    const second = await provider.generate(next);
+    assert.equal(second.inference?.deadline, deadline);
+    for (const body of endpoint.requests.slice(-2)) {
+      assert.deepEqual(body.reasoning, { experimental: { persistent: { deadline: '24h' } } });
+      assert.equal(body.service_tier, 'ultrafast');
+      assert.equal(body.store, false);
+      assert.equal(body.background, undefined);
+      assert.deepEqual((body.tools as JsonObject[]).map(tool => tool.type), ['function', 'clock']);
+    }
+    assert.deepEqual((endpoint.requests.at(-1)!.input as JsonObject[]).slice(3, 3 + clock.length), clock);
+    Object.assign(config, { speedMode: 'auto', persistentReasoning: false });
+    const normal = await provider.generate(next);
+    assert.equal(normal.inference, undefined);
+    const last = endpoint.requests.at(-1)!;
+    assert.deepEqual(last.reasoning, { effort: 'max' });
+    assert.equal(last.service_tier, undefined);
+    assert.doesNotMatch(JSON.stringify(last), /clock_call|reasoning_deadline|current_time_reminder|"clock"|persistent/);
+  }
+});
+
+test('Fast sends a service tier on both OpenAI protocols and reports the tier actually served', async context => {
+  const endpoint = await server((body, result) => {
+    if (body.messages) {
+      if (body.stream) sse(result, [{ choices: [], service_tier: 'priority' }, { choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }, '[DONE]']);
+      else json(result, { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }], service_tier: 'priority' });
+    } else {
+      const response = { status: 'completed', output: [], service_tier: 'default' };
+      if (body.stream) sse(result, [{ type: 'response.completed', response }]);
+      else json(result, response);
+    }
+  });
+  context.after(() => endpoint.close());
+  for (const protocol of ['chat', 'responses']) for (const stream of [true, false]) {
+    const config = configSchema.parse({ provider: protocol, model: 'alias', baseURL: endpoint.url, stream, speedMode: 'fast' });
+    const provider = new OpenAIProvider(config, 'fixture');
+    const answer = await provider.generate(request);
+    assert.deepEqual(answer.inference, { speed: 'fast', served: protocol === 'chat' ? 'priority' : 'default' });
+    assert.equal(endpoint.requests.at(-1)!.service_tier, 'fast');
+    assert.equal(endpoint.requests.at(-1)!.reasoning, undefined);
+    if (protocol === 'chat') {
+      Object.assign(config, { speedMode: 'ultrafast', persistentReasoning: true });
+      await provider.generate(request);
+      assert.equal(endpoint.requests.at(-1)!.service_tier, undefined);
+      assert.doesNotMatch(JSON.stringify(endpoint.requests.at(-1)), /persistent|"clock"/);
+    }
+  }
+});
+
+test('persistent requests do not resubmit truncated streams, execute unconfirmed calls or ignore an expired deadline', async context => {
+  const endpoint = await server((body, result) => {
+    if (body.stream) return sse(result, [{ type: 'response.created' }]);
+    if (body.service_tier) return json(result, { status: 'incomplete', incomplete_details: { reason: 'reasoning_deadline_exceeded' } });
+    json(result, { status: 'completed', output: [{ type: 'function_call', name: 'file_read', arguments: '{}', call_id: 'call' }] });
+  });
+  context.after(() => endpoint.close());
+  const config = configSchema.parse({ model: 'test', baseURL: endpoint.url, persistentReasoning: true, persistentBackend: 'native', streamRetries: 3 });
+  const provider = new OpenAIProvider(config, 'fixture');
+  await assert.rejects(provider.generate(request), { code: 'INCOMPLETE_RESPONSE' });
+  config.stream = false;
+  await assert.rejects(provider.generate(request), { code: 'PERSISTENT_UNCONFIRMED' });
+  config.speedMode = 'fast';
+  await assert.rejects(provider.generate(request), { code: 'REASONING_DEADLINE' });
+  assert.equal(endpoint.requests.length, 3);
+});
+
 test('Responses preserves effort without requesting summaries or mixing them into text', async context => {
   const output = [
     { type: 'reasoning', id: 'reason', summary: [{ type: 'summary_text', text: '检查输入' }, { type: 'summary_text', text: '比对结果' }], encrypted_content: 'opaque' },

@@ -17,6 +17,7 @@ export const SLASH_COMMANDS = localized((): CompletionItem[] => [
   { name: '/new', description: tr('新建会话') },
   { name: '/sessions', description: tr('打开历史会话') },
   { name: '/state', description: tr('查看当前任务') },
+  { name: '/goal', description: tr('持续推进目标，按验收结果自动续跑'), arguments: tr('[目标或操作]'), completions: ['status', 'pause', 'resume', 'stop'] },
   { name: '/btw', description: tr('打开侧聊，查看主线程动态'), arguments: tr('[问题]') },
   { name: '/jobs', description: tr('查看后台任务与输出'), arguments: tr('[任务ID]') },
   { name: '/stop', description: tr('停止后台任务'), arguments: tr('<任务ID>') },
@@ -26,6 +27,8 @@ export const SLASH_COMMANDS = localized((): CompletionItem[] => [
   { name: '/settings', description: tr('打开设置') },
   { name: '/addons', description: locale() === 'zh' ? '插件、工具与布局' : 'Addons, tools and layouts' },
   { name: '/models', description: tr('管理模型接口和 API Key') },
+  { name: '/speed', description: tr('推理速度（加速可能额外收费）'), arguments: '[auto|fast|ultrafast]', completions: ['auto', 'fast', 'ultrafast'] },
+  { name: '/persistent', description: tr('CLI 持久推理（最长 24 小时）'), arguments: '[on|off|native]', completions: ['on', 'off', 'native'] },
   { name: '/scope', description: tr('查看或切换会话存储'), arguments: '[user|project]' },
   { name: '/bottom', description: tr('回到底部并跟随输出') },
   { name: '/budget', description: tr('动态上下文预算'), arguments: tr('[最小值 最大值]') },
@@ -53,7 +56,7 @@ export function matchingCommands(input: string, extra: CompletionItem[] = []): C
   const separator = query.search(/\s/);
   if (separator >= 0) {
     const name = query.slice(0, separator);
-    const item = extra.find(command => command.name.toLowerCase() === name || command.aliases?.some(alias => alias.toLowerCase() === name));
+    const item = SLASH_COMMANDS().find(command => command.name === name) ?? extra.find(command => command.name.toLowerCase() === name || command.aliases?.some(alias => alias.toLowerCase() === name));
     if (!item?.completions) return [];
     const prefix = query.slice(separator).trimStart();
     return item.completions.filter(value => value.toLowerCase().startsWith(prefix) && value.toLowerCase() !== prefix)

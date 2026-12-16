@@ -76,6 +76,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS message_queue (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), text TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS queue_session ON message_queue(session_id,status);
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS goal_interrupts (
+        run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, action TEXT NOT NULL CHECK(action IN ('pause', 'stop'))
+      );
       CREATE TABLE IF NOT EXISTS background_jobs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS background_jobs_session ON background_jobs(session_id);
       CREATE TABLE IF NOT EXISTS changes (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), data TEXT NOT NULL);
@@ -337,6 +340,16 @@ export class Store {
   consumeMessage(id: string): void { this.db.prepare("UPDATE message_queue SET status='consumed' WHERE id=? AND status='pending'").run(id); }
   cancelQueue(sessionId: string): void { this.db.prepare("UPDATE message_queue SET status='cancelled' WHERE session_id=? AND status='pending'").run(sessionId); }
   saveRun(run: RunRecord): void { this.db.prepare('INSERT INTO runs VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(run.id, run.sessionId, JSON.stringify(run)); }
+  requestGoalInterrupt(sessionId: string, action: 'pause' | 'stop'): boolean {
+    const result = this.db.prepare(`INSERT INTO goal_interrupts(run_id,action)
+      SELECT runs.id, ? FROM runs JOIN sessions ON sessions.id=runs.session_id
+      WHERE runs.session_id=? AND json_extract(runs.data,'$.status')='running' AND json_extract(sessions.data,'$.goal.status')='running'
+      ORDER BY runs.rowid DESC LIMIT 1 ON CONFLICT(run_id) DO UPDATE SET action=excluded.action WHERE action!='stop'`).run(action, sessionId);
+    return result.changes > 0;
+  }
+  goalInterrupt(runId: string): 'pause' | 'stop' | undefined {
+    return this.db.prepare('SELECT action FROM goal_interrupts WHERE run_id=?').get(runId)?.action as 'pause' | 'stop' | undefined;
+  }
   runs(sessionId: string): RunRecord[] { return this.db.prepare('SELECT data FROM runs WHERE session_id=? ORDER BY rowid DESC').all(sessionId).map(row => JSON.parse(row.data as string) as RunRecord); }
   saveBackgroundJob(job: BackgroundJob): void {
     this.db.prepare('INSERT INTO background_jobs VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data')
@@ -383,7 +396,11 @@ export class Store {
       if (run.status !== 'running') continue;
       run.status = 'interrupted'; run.finishedAt = now(); run.error = 'Previous process stopped before the run completed';
       this.saveRun(run);
-      const session = this.getSession(run.sessionId); session.status = 'interrupted'; this.saveSession(session);
+      const session = this.getSession(run.sessionId);
+      session.status = 'interrupted';
+      if (session.goal?.status === 'running') session.goal.status = this.goalInterrupt(run.id) === 'stop' ? 'stopped' : 'paused';
+      if (session.goal?.status === 'stopped') session.status = 'idle';
+      this.saveSession(session);
     }
   }
 }

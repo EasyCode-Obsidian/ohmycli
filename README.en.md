@@ -226,6 +226,58 @@ If you're in the source directory, try this prompt with the README you're readin
 
 After the reply, enter `/metrics` to see the number of model requests, input and output tokens, and any cache usage reported by the provider.
 
+## Persistent execution and goals
+
+**You don't have to keep typing “continue.”** ohmycli manages progress locally with any configured provider. For example:
+
+```text
+/goal Reconcile three monthly reports, cite each discrepancy and its source, and verify the net difference
+```
+
+After a candidate answer, the CLI makes a **separate, tool-free review request** to the same model. It checks the objective against the answer, plan and excerpts of recent tool results. Unmet criteria go back into the working context without adding synthetic user instructions. Permission denials, missing user input, invalid reviews or repeated lack of progress halt automatic work. Reviews are model judgments, not a substitute for independent tests or human verification.
+
+| Command | Purpose |
+| --- | --- |
+| `/goal <objective>` | Run one goal without changing workspace defaults |
+| `/goal status` or `/state` | Inspect steps, checks, evidence, blockers and deadline |
+| `/goal pause`, `/goal resume [clarification]` | Save progress or resume with additional information |
+| `/goal stop` | End the goal without undoing earlier operations |
+| `/persistent on`, `/persistent off` | Enable or disable automatic review and continuation for new workspace tasks. Off by default. |
+
+In scripts, only the accepted answer goes to stdout. Progress and usage go to stderr. A second terminal can check status or request a pause or stop. Resume after the original process exits:
+
+```sh
+ohmycli goal "Find three anomalies in the sales data and cite source rows"
+ohmycli goal status --session <ID>
+ohmycli goal pause --session <ID>
+ohmycli goal resume "Exclude refunded orders" --session <ID>
+```
+
+**Execution is local, not hosted.** Each window lasts up to 24 hours, including tool and approval waits. Compaction, automatic continuation and early pauses preserve the deadline. Resume manually after expiry. Closing the terminal stops execution; reopen the same session and run `/goal resume`. Reviews and continuations use extra tokens, included in `/metrics` and `/stats`. Automatic steps share the same run input budget, request timeouts and permissions. Use `--persistent` for a single invocation.
+
+## GPT and Claude inference modes
+
+Choose speed and reasoning effort in `/settings` → **Model & requests**. The default leaves speed to the provider. **Acceleration and long reasoning turns can cost more.** Availability depends on the model, account, and gateway.
+
+| Protocol | Speed tiers | Reasoning options |
+| --- | --- | --- |
+| GPT · Responses | Fast, Ultrafast | Effort or native persistent reasoning |
+| GPT · Chat Completions | Fast | Effort |
+| Claude · Messages | Fast | Adaptive thinking and effort |
+
+Use `/speed fast` or `/speed ultrafast` to request acceleration, and `/speed auto` to restore the default. Slash commands and settings are saved in the workspace. For a single invocation, use flags instead:
+
+```sh
+ohmycli --fast
+ohmycli --ultrafast
+ohmycli exec --persistent "Cross-check these reports and document each discrepancy with evidence"
+ohmycli exec --speed auto --no-persistent --effort medium "Summarize the meeting notes"
+```
+
+`/metrics` shows the requested and reported tiers, for example `fast → priority`. A missing tier is marked unconfirmed. Title generation, connection checks, and BTW side chats do not inherit these main-task modes.
+
+Only `/persistent native` or `--native-persistent` request the experimental hosted clock and per-turn 24-hour deadline on compatible Responses endpoints, replacing effort. If the gateway does not confirm the deadline, the CLI will not execute tools from that response. The default `/persistent on` and `/goal` paths do not require these provider-specific fields.
+
 ## Monitor usage and tune compression
 
 `/metrics` shows the input, output, cache reads, and cache writes reported by your provider. `/stats` shows session totals, time to first text (TTFS), and output tokens per second (TPS), both per turn and on average. The token count for the full conversation history is a local estimate, not a substitute for a controlled comparison.

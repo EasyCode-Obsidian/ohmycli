@@ -3,6 +3,7 @@ import { modelText } from './evidence.js';
 import type Anthropic from '@anthropic-ai/sdk';
 import type { Config } from './config.js';
 import { outputReserve } from './budget.js';
+import { activeModes, claudeEffort, speedReport } from './model-modes.js';
 import { providerConnection } from './provider-connection.js';
 import { HarnessError, type ContextRequest, type JsonObject, type ModelReply, type Provider, type ToolDefinition } from './types.js';
 import { ClaudeCache, claudeUsage } from './claude-cache.js';
@@ -56,6 +57,8 @@ export class ClaudeProvider implements Provider {
     const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
     deadline.throwIfAborted();
     const { key, url } = this.connection;
+    const { speedMode, claudeAdaptiveThinking } = activeModes(this.config);
+    const effort = claudeEffort(this.config.reasoningEffort);
     const baseURL = url.href.replace(/\/+$/, '').replace(/\/v1$/, '');
     const client = await (this.client ??= import('@anthropic-ai/sdk').then(({ default: Client }) => new Client({
       apiKey: key || 'local-no-key', authToken: null, baseURL, timeout: this.config.requestTimeoutMs, logLevel: 'off',
@@ -73,9 +76,13 @@ export class ClaudeProvider implements Provider {
       deadline.throwIfAborted();
       const cache = this.cache.policy(this.config);
       const tools = claudeTools(request.tools);
-      const input = { model: this.config.model, max_tokens: outputReserve(this.config), ...claudeInput(request, cache.control),
+      const input: Anthropic.MessageCreateParamsNonStreaming = { model: this.config.model, max_tokens: outputReserve(this.config), ...claudeInput(request, cache.control),
+        ...(speedMode === 'fast' ? { speed: 'fast' } : {}),
+        ...(claudeAdaptiveThinking ? { thinking: { type: 'adaptive' } } : {}),
+        ...(effort ? { output_config: { effort } } : {}),
         ...(tools.length ? { tools } : {}) };
-      const options = { signal: deadline, maxRetries: this.config.streamRetries };
+      const options = { signal: deadline, maxRetries: this.config.streamRetries,
+        ...(speedMode === 'fast' ? { headers: { 'anthropic-beta': 'fast-mode-2026-02-01' } } : {}) };
       try {
         let message: Anthropic.Message;
         let deltaUsage: Partial<Anthropic.Usage> = {};
@@ -86,6 +93,7 @@ export class ClaudeProvider implements Provider {
             if (event.type === 'message_delta') {
               const usage = event.usage as Partial<Anthropic.Usage>;
               if (usage.cache_creation) deltaUsage = { cache_creation: usage.cache_creation };
+              if (usage.speed) deltaUsage.speed = usage.speed;
             }
             if (event.type === 'content_block_start' && event.content_block.type === 'tool_use') firstTokenMs ??= performance.now() - started;
           });
@@ -102,6 +110,7 @@ export class ClaudeProvider implements Provider {
         if (!visibleText) forward(text);
         if (calls.length) firstTokenMs ??= performance.now() - started;
         return { text, calls, replay: message.content as unknown as JsonObject[], firstTokenMs,
+          ...(speedMode === 'fast' ? { inference: speedReport(speedMode, deltaUsage.speed ?? message.usage?.speed) } : {}),
           cacheHints: { breakpoints: cache.status, keyEnabled: false, adapterAttempts: attempt, ...(cache.ttl ? { ttl: cache.ttl } : {}) },
           usage: claudeUsage({ ...message.usage, ...deltaUsage }),
         };

@@ -8,6 +8,8 @@ import { permissionMode, savePermissions } from './permissions/policy.js';
 import { textQuestions, emptyAnswer } from './interaction.js';
 import { textApprover } from './permissions/approvals.js';
 import { ModelInterfaces, configuredApiKey, withModelInterface, type ModelSettings } from './model-interfaces.js';
+import { activeModes, inferenceLabel, modeCommand, nativePersistent, validateModes } from './model-modes.js';
+import { goalReport, haltGoal, parseGoal, resumable, type GoalRun } from './goals.js';
 import { Store } from './store.js';
 import type { BackgroundTasks } from './background.js';
 import { acquireWorkspaceLock } from './lock.js';
@@ -34,6 +36,8 @@ ${tr('用法：')}
   ohmycli exec "task" [--session id] [--model name]  ${tr('在界面外执行任务（别名：run）')}
   ohmycli chat [--session id] [--provider responses|chat|claude|gemini] [--model name]
   ohmycli continue --session id
+  ohmycli goal "task" [--session id]           ${tr('持续推进目标，按验收结果自动续跑')}
+  ohmycli goal status|pause|resume|stop --session id
   ohmycli sessions
   ohmycli jobs [job-id] [--session id]
   ohmycli inspect --session id
@@ -59,12 +63,19 @@ ${tr('选项：')}
   --base-url url        ${tr('所选协议的基础地址')}
   --permission-mode mode  ${tr('standard（默认）、readonly、full-access')}
   --no-stream           ${tr('关闭流式输出')}
+  --speed auto|fast|ultrafast  ${tr('推理速度（加速可能额外收费）')}
+  --fast, --ultrafast   ${tr('对应 --speed fast 或 --speed ultrafast')}
+  --persistent, --no-persistent  ${tr('CLI 持久推理（最长 24 小时）')}
+  --native-persistent   ${tr('GPT 原生持久推理（仅 Responses）')}
+  --effort level        ${tr('选择模型支持的推理强度。')}
   --all                 ${tr('包含已归档会话')}
   -V, --version         ${tr('显示版本号')}
   -h, --help            ${tr('显示帮助')}
 
 ${tr('聊天命令：')}
   /help /state /context /metrics /stats /instructions /continue /exit
+  /speed [auto|fast|ultrafast]    /persistent [on|off|native]
+  /goal <task>    /goal status|pause|resume|stop
   /jobs [job-id]             ${tr('列出后台任务或查看其输出')}
   /stop <job-id>             ${tr('停止后台任务')}
   /scope                     ${tr('查看会话存储位置')}
@@ -85,6 +96,8 @@ async function main(): Promise<void> {
     workspace: { type: 'string', short: 'C' }, scope: { type: 'string' }, session: { type: 'string' }, provider: { type: 'string' }, model: { type: 'string' },
     'base-url': { type: 'string' }, 'no-stream': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
     'permission-mode': { type: 'string' }, lang: { type: 'string' },
+    speed: { type: 'string' }, fast: { type: 'boolean' }, ultrafast: { type: 'boolean' }, effort: { type: 'string' },
+    persistent: { type: 'boolean' }, 'no-persistent': { type: 'boolean' }, 'native-persistent': { type: 'boolean' },
     all: { type: 'boolean' }, last: { type: 'boolean' }, version: { type: 'boolean', short: 'V' },
   } });
   const requested = parsed.positionals[0] ?? 'tui';
@@ -99,8 +112,10 @@ async function main(): Promise<void> {
     stdout.write(help()); return;
   }
   if (!['setup', 'init', 'tui', 'resume', 'chat', 'run', 'continue', 'sessions', 'jobs', 'inspect', 'stats', 'tools', 'doctor', 'prompt', 'config', 'budget',
-    'archive', 'restore', 'export', 'scope', 'addon'].includes(command)) throw new HarnessError('UNKNOWN_COMMAND', tr('未知命令：{0}。请使用 --help。', command));
+    'archive', 'restore', 'export', 'scope', 'addon', 'goal'].includes(command)) throw new HarnessError('UNKNOWN_COMMAND', tr('未知命令：{0}。请使用 --help。', command));
   let sessionId = parsed.values.session;
+  const goalCommand = command === 'goal' ? parseGoal(parsed.positionals.slice(1).join(' ')) : undefined;
+  if (goalCommand && goalCommand.action !== 'start' && !sessionId) throw new HarnessError('SESSION_REQUIRED', tr('请提供 --session 参数。'));
   if (command === 'resume') {
     const id = parsed.positionals[1];
     if (parsed.positionals.length > 2 || id && sessionId || parsed.values.last && (id || sessionId)) {
@@ -123,6 +138,17 @@ async function main(): Promise<void> {
   if (parsed.values.model) overrides.model = parsed.values.model;
   if (parsed.values['base-url']) overrides.baseURL = parsed.values['base-url'];
   if (parsed.values['no-stream']) overrides.stream = false;
+  const { speed, fast, ultrafast, effort, persistent, 'no-persistent': disablePersistent } = parsed.values;
+  const native = parsed.values['native-persistent'];
+  if ([speed, fast, ultrafast].filter(value => value !== undefined).length > 1 || [persistent, disablePersistent, native].filter(Boolean).length > 1) {
+    throw new HarnessError('INVALID_MODE', tr('请勿同时指定多个速度档位或相反的持久推理选项。'));
+  }
+  if (speed !== undefined || fast || ultrafast) overrides.speedMode = fast ? 'fast' : ultrafast ? 'ultrafast' : speed;
+  if (persistent || disablePersistent || native) {
+    overrides.persistentReasoning = !disablePersistent;
+    overrides.persistentBackend = native ? 'native' : 'cli';
+  }
+  if (effort) overrides.reasoningEffort = effort === 'auto' ? '' : effort;
   if (parsed.values['permission-mode']) overrides.permissionMode = permissionMode.parse(parsed.values['permission-mode']);
   const configured = explicitScope ? undefined : loadConfig(root, overrides, paths.user);
   if (configured) setLanguage(configured.language);
@@ -136,6 +162,10 @@ async function main(): Promise<void> {
   let extensions: Extensions | undefined;
   let unlock: (() => void) | undefined;
   try {
+    if (goalCommand?.action === 'status') {
+      stdout.write(goalReport(store.getSession(sessionId!)) + '\n');
+      return;
+    }
     if (command === 'sessions') { stdout.write(JSON.stringify(store.sessions(parsed.values.all), null, 2) + '\n'); return; }
     if (command === 'jobs') {
       const { BackgroundTasks } = await import('./background.js');
@@ -151,10 +181,26 @@ async function main(): Promise<void> {
     if (command === 'inspect') {
       if (!parsed.values.session) throw new HarnessError('SESSION_REQUIRED', tr('请提供 --session 参数。'));
       const session = store.getSession(parsed.values.session);
-      stdout.write(redactSecrets(JSON.stringify({ id: session.id, title: session.title, status: session.status, promptVersion: session.promptVersion, state: session.state, instructions: session.instructions, memories: store.memories(session.id), working: session.working, epoch: session.frame.epoch, metrics: store.metrics(session.id), runs: store.runs(session.id), changes: store.changes(session.id) }, null, 2)) + '\n');
+      stdout.write(redactSecrets(JSON.stringify({ id: session.id, title: session.title, status: session.status, promptVersion: session.promptVersion, state: session.state, goal: session.goal, instructions: session.instructions, memories: store.memories(session.id), working: session.working, epoch: session.frame.epoch, metrics: store.metrics(session.id), runs: store.runs(session.id), changes: store.changes(session.id) }, null, 2)) + '\n');
       return;
     }
-    unlock = acquireWorkspaceLock(paths.project);
+    try { unlock = acquireWorkspaceLock(paths.project); }
+    catch (error) {
+      if (error instanceof HarnessError && error.code === 'WORKSPACE_LOCKED' && (goalCommand?.action === 'stop' || goalCommand?.action === 'pause')
+        && store.requestGoalInterrupt(sessionId!, goalCommand.action)) {
+        stdout.write(tr('已发送目标控制请求：{0}。请用 goal status 确认。', goalCommand.action) + '\n');
+        return;
+      }
+      throw error;
+    }
+    if (goalCommand?.action === 'stop' || goalCommand?.action === 'pause') {
+      store.recoverRuns();
+      const session = store.getSession(sessionId!);
+      haltGoal(session, goalCommand.action);
+      store.saveSession(session);
+      stdout.write(goalReport(session) + '\n');
+      return;
+    }
     let legacyConfig = configured ?? loadConfig(root, overrides, paths.user);
     setLanguage(legacyConfig.language);
     const interfaces = new ModelInterfaces(paths.project);
@@ -182,6 +228,11 @@ async function main(): Promise<void> {
     const activeInterface = interfaces.active;
     const modelOverrides = selectedOverrides();
     const config = withModelInterface(legacyConfig, activeInterface, modelOverrides);
+    validateModes(config.provider, {
+      ...(effort ? { reasoningEffort: config.reasoningEffort } : {}),
+      ...(overrides.speedMode !== undefined || process.env.OHMYCLI_SPEED ? { speedMode: config.speedMode } : {}),
+      ...(native ? { persistentBackend: 'native' } : {}),
+    });
     if (command === 'budget') {
       const range = parsed.positionals.slice(1);
       if (range.length) {
@@ -204,7 +255,7 @@ async function main(): Promise<void> {
       const auth = interfaces.authentication(config);
       const credentialConfigured = Boolean(configuredApiKey(config, paths, auth));
       stdout.write(JSON.stringify({ version: VERSION, node: process.version, workspace: root, database: 'ready', storageScope: store.scope,
-        dataDirectory: store.directory, language: config.language, locale: locale(), provider: config.provider, permissionMode: config.permissionMode,
+        dataDirectory: store.directory, language: config.language, locale: locale(), provider: config.provider, permissionMode: config.permissionMode, ...activeModes(config),
         model: config.model || tr('（未配置）'), baseURL: config.baseURL, modelInterface: auth ? activeInterface?.name : undefined,
         credentialConfigured, tty: Boolean(stdin.isTTY), next: !config.model || requiresKey(config) && !credentialConfigured
           ? tr('请运行 ohmycli setup 配置接口、模型和密钥') : tr('可以开始交互式对话') }, null, 2) + '\n'); return;
@@ -221,6 +272,7 @@ async function main(): Promise<void> {
         const defaults = key === 'provider' ? switchedProviderDefaults(config.provider, providerSchema.parse(value)) : {};
         const changes = adjustInputCeiling(config, { ...defaults, [key]: value });
         const updated = configSchema.parse({ ...config, ...changes });
+        validateModes(updated.provider, changes);
         apiEndpoint(updated.baseURL);
         budgetBounds(updated);
         if (key === 'permissionMode' && explicitScope !== 'user') {
@@ -305,7 +357,8 @@ async function main(): Promise<void> {
       stderr.write(tr('\n[PERMISSION_DENIED] 当前没有交互终端，已拒绝需要审批的操作。请在终端中运行或使用 ohmycli setup 管理权限。\n'));
       return 'deny' as const;
     };
-    const harness = new Harness(store, config, provider, session, background, runtimeExtensions, approve, interactive ? textQuestions(readPrompt) : undefined);
+    const createHarness = () => new Harness(store, config, provider, session, background, runtimeExtensions, approve, interactive ? textQuestions(readPrompt) : undefined);
+    let harness = createHarness();
     stderr.write(tr('会话 {0}\n工作区 {1}\n存储 {2}\n接口 {3} · 模型 {4}\n', session.id, root, scopeLabels()[store.scope], config.provider, config.model));
     let active: AbortController | null = null;
     const interrupt = (): void => {
@@ -313,14 +366,18 @@ async function main(): Promise<void> {
       else if (command !== 'chat') { process.exitCode = 130; void background.close(); }
     };
     process.on('SIGINT', interrupt);
-    const run = async (text: string | null): Promise<void> => {
+    const run = async (text: string | null, goal?: GoalRun['action']): Promise<void> => {
       active = new AbortController();
       try {
-        await harness.run(text, {
+        const finalOnly = command !== 'chat' && (goal || text === null && resumable(session.goal) || config.persistentReasoning && !nativePersistent(config));
+        const answer = await harness.run(text, {
+          ...(goal ? { goal } : {}),
           signal: active.signal,
-          onText: value => stdout.write(value),
+          onText: value => { if (!finalOnly) stdout.write(value); },
+          onEvent: event => { if (event.type === 'review') stderr.write('\n[' + tr('目标验收') + ']\n'); },
           onTool: (name, ok) => stderr.write(`\n[${ok ? 'ok' : 'check'}] ${name}\n`),
           onMetrics: metric => {
+            if (metric.inference) stderr.write('\n[' + tr('请求模式') + '] ' + terminalText(inferenceLabel(metric.inference)) + '\n');
             const trace = metric.contextBreakdown?.assembly;
             const mode = trace ? ` · ${trace.strategy}/${trace.phase}` : '';
             const cache = metric.reported && metric.cacheReadReported !== false ? metric.cachedTokens : tr('未返回');
@@ -328,14 +385,16 @@ async function main(): Promise<void> {
             stderr.write(tr('\n[上下文] ~{0} tokens{1} · 输入 {2} · 缓存读取 {3}{4} · {5}s\n', metric.estimatedInputTokens, mode, metric.reported ? metric.inputTokens : tr('未返回'), cache, writes, (metric.durationMs / 1000).toFixed(2)));
           },
         });
+        if (finalOnly) stdout.write(answer);
         const stats = sessionEfficiency(store.metrics(session.id));
         if (stats.latestRun) stderr.write(tr('[本轮] {0} · [平均] {1}\n', speedLabel(stats.latestRun), speedLabel({ ttfsMs: stats.meanTtfsMs, tps: stats.meanTps })));
         stdout.write('\n');
       } finally { active = null; }
     };
     try {
-      if (command === 'run' || command === 'continue') {
-        await run(command === 'run' ? parsed.positionals.slice(1).join(' ') : null);
+      if (command === 'run' || command === 'continue' || goalCommand) {
+        if (goalCommand && 'text' in goalCommand) await run(goalCommand.text, goalCommand.action);
+        else await run(command === 'run' ? parsed.positionals.slice(1).join(' ') : null);
         if (background.count) {
           stderr.write(tr('等待 {0} 个后台任务完成，Ctrl+C 停止。\n', background.count));
           await background.waitForAll();
@@ -385,6 +444,22 @@ async function main(): Promise<void> {
             } else if (input === '/help') {
               stdout.write(help());
               for (const item of addonCommands) stdout.write('\n' + terminalText(commandHelp(item)) + '\n');
+            } else if (/^\/(?:speed|persistent)(?:\s|$)/.test(input)) {
+              const [name, ...args] = input.split(/\s+/);
+              const { changes, notice } = modeCommand(config, name!, args.join(' '));
+              if (changes) {
+                saveWorkspaceSettings(paths.project, changes);
+                Object.assign(config, changes);
+                if (changes.persistentReasoning !== undefined) harness = createHarness();
+              }
+              stdout.write(notice + '\n');
+            } else if (/^\/goal(?:\s|$)/.test(input)) {
+              const command = parseGoal(input.slice(5));
+              if ('text' in command) await run(command.text, command.action);
+              else {
+                if (command.action !== 'status') { haltGoal(session, command.action); store.saveSession(session); }
+                stdout.write(goalReport(session) + '\n');
+              }
             } else if (input === '/state') write(taskStateLines(session.state, width));
             else if (input === '/instructions') write(instructionLines(session.instructions, width));
             else if (input === '/scope') stdout.write(terminalText(`${scopeLabels()[store.scope]}  ${store.directory}\n`));

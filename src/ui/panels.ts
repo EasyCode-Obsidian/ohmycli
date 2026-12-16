@@ -1,6 +1,8 @@
 import { tr, localized, locale } from '../i18n.js';
 import { parsePatch } from 'diff';
 import { speedLabel } from './speed.js';
+import { inferenceLabel } from '../model-modes.js';
+import { goalReport } from '../goals.js';
 import stringWidth from 'string-width';
 import type { ContextBudgetPresentation } from '../budget.js';
 import { cacheReadRatio, sessionEfficiency } from '../metrics.js';
@@ -189,9 +191,10 @@ function breakdownRows(breakdown: ContextBreakdown, width: number): DisplayLine[
   })];
 }
 
-function cacheFields(metric: Metrics): Field[] {
+function requestFields(metric: Metrics): Field[] {
   const ratio = cacheReadRatio(metric);
   const fields: Field[] = [[tr('输入缓存比例'), ratio === null ? tr('未返回') : `${(ratio * 100).toFixed(1)}%`, ratio ? 'success' : 'muted']];
+  if (metric.inference) fields.push([tr('请求模式'), inferenceLabel(metric.inference)]);
   const trace = metric.cache;
   if (trace) {
     const changes = [trace.toolsChanged && tr('工具变化'), trace.systemChanged && tr('指令变化'), trace.snapshotChanged && tr('快照变化')].filter(Boolean);
@@ -228,7 +231,7 @@ function usageLines({ metrics, efficiency }: Pick<SessionView, 'metrics' | 'effi
   const latest = [section(tr('最近对话请求'), rightWidth, 'usage:latest'), ...(last
     ? properties([[tr('完成耗时'), (last.durationMs / 1000).toFixed(2) + 's'],
       [tr('首个输出'), last.firstTokenMs === null ? '—' : (last.firstTokenMs / 1000).toFixed(2) + 's'],
-      ...cacheFields(last), [tr('上下文估算'), number(last.estimatedInputTokens)], [tr('完整历史估算'), number(last.fullHistoryEstimate)],
+      ...requestFields(last), [tr('上下文估算'), number(last.estimatedInputTokens)], [tr('完整历史估算'), number(last.fullHistoryEstimate)],
     ], rightWidth, 'usage:latest:details')
     : lines(tr('暂无请求记录。'), rightWidth, 'muted', 'usage:empty'))];
   const speed = efficiency.turns.length ? [blank, ...properties([
@@ -277,7 +280,10 @@ export function panelLines(panel: Exclude<Panel, 'chat' | 'running' | 'settings'
         changeStatus()[change.status], change.status === 'applied' ? 'success' : change.status === 'pending' ? 'warning' : change.status === 'failed' ? 'error' : 'muted',
         [toolSummary(change.operation, '{}'), stamp(change.createdAt), change.id].join('  '), index, selection, width))]
       : [section(tr('变更记录'), width, 'changes:list'), ...lines(tr('当前会话没有文件变更。'), width, 'muted', 'changes:empty')];
-    case 'tasks': return planLines(data, width, rows, budget);
+    case 'tasks': return [
+      ...(data.session.goal ? [section(tr('目标状态'), width, 'goal'), ...lines(goalReport(data.session), width, 'normal', 'goal:report'), blank] : []),
+      ...planLines(data, width, rows, budget),
+    ];
     case 'memory': return [section(tr('会话记忆'), width, 'memory:list', tr('{0} 条可用', memories.filter(memory => memory.active && !memory.stale).length)),
       ...(memories.length ? memories.flatMap(memory => {
         const state = memory.stale ? tr('已失效') : !memory.active ? tr('已替代') : memory.pinned ? tr('已固定') : '';
@@ -337,13 +343,13 @@ export function requestLines(metrics: Metrics[], width: number): DisplayLine[] {
   const ms = (value: number | null) => value === null ? '—' : Math.round(value) + ' ms';
   const requests = metrics.flatMap((metric, index) => {
     const key = `request:${index}`;
-    return [section(`${index + 1}  ${metric.purpose === 'title' ? tr('生成标题') : metric.purpose === 'btw' ? tr('BTW 侧聊') : tr('对话请求')}`, width, key, tr('阶段 {0}', metric.epoch)),
+    return [section(`${index + 1}  ${metric.purpose === 'title' ? tr('生成标题') : metric.purpose === 'btw' ? tr('BTW 侧聊') : metric.purpose === 'review' ? tr('目标验收') : tr('对话请求')}`, width, key, tr('阶段 {0}', metric.epoch)),
       ...properties([
         [tr('实际输入'), metric.reported ? number(metric.inputTokens) + (metric.inputTokensComplete === false ? tr('（部分）') : '') : tr('未返回')],
         [tr('实际输出'), metric.reported ? number(metric.outputTokens) : tr('未返回')],
         [tr('缓存读取'), metric.reported && metric.cacheReadReported !== false ? number(metric.cachedTokens) : tr('未返回')],
         [tr('缓存写入'), metric.reported && metric.cacheWriteReported !== false && metric.cacheWriteTokens != null ? number(metric.cacheWriteTokens) : tr('未返回')], [tr('估算输入'), number(metric.estimatedInputTokens)],
-        ...cacheFields(metric),
+        ...requestFields(metric),
         [tr('模型耗时'), ms(metric.durationMs)], [tr('首个输出'), ms(metric.firstTokenMs)], [tr('上下文准备'), ms(metric.preparationMs ?? null)],
         ...(metric.turnSpeed ? [[tr('本轮速度'), speedLabel(metric.turnSpeed)] as Field] : []),
       ], width, key + ':usage'), blank];
@@ -436,7 +442,7 @@ export function searchLines(matches: ReturnType<Store['search']>, query: string,
 }
 
 interface SnapshotIndex {
-  activeUserDirectives?: Pick<Instruction, 'id' | 'text'>[];
+  activeUserDirectives?: Array<{ id?: string; text: string }>;
   workingIndex?: Pick<WorkingEntry, 'id' | 'artifactId' | 'label' | 'stale'>[];
   memoryIndex?: (Pick<Memory, 'id' | 'kind' | 'stale'> & { excerpt: string })[];
   pinnedMemories?: Pick<Memory, 'id' | 'kind' | 'stale' | 'text'>[];
@@ -454,7 +460,9 @@ export function taskStateLines(state: TaskState, width: number, key = 'task'): D
 
 export function contextLines(session: Session, budget: ContextBudgetPresentation, latest: ContextBreakdown | undefined, width: number): DisplayLine[] {
   const snapshot = parseJson(session.frame.snapshot) as SnapshotIndex | undefined;
-  const directives = snapshot?.activeUserDirectives ?? session.instructions.filter(item => item.active);
+  const active = session.instructions.filter(item => item.active);
+  const directives = Array.isArray(snapshot?.activeUserDirectives)
+    ? snapshot.activeUserDirectives.filter(item => typeof item?.text === 'string') : active;
   const working = snapshot?.workingIndex ?? [];
   const memories = [...(snapshot?.pinnedMemories ?? []).map(memory => ({ ...memory, excerpt: memory.text, pinned: true })),
     ...(snapshot?.memoryIndex ?? []).map(memory => ({ ...memory, pinned: false }))];
@@ -469,7 +477,11 @@ export function contextLines(session: Session, budget: ContextBudgetPresentation
     ...(latest ? [blank, ...breakdownRows(latest, width)] : []),
     blank, ...taskStateLines(session.state, width, 'context:task'),
     ...(directives.length ? [blank, section(tr('当前指令'), width, 'context:directives', tr('{0} 条', directives.length)),
-      ...directives.flatMap(item => detailEntry(item.id, excerpt(item.text), '', width, `context:directive:${item.id}`))] : []),
+      ...directives.flatMap((item, index) => {
+        const original = active[index];
+        const id = (typeof item.id === 'string' && item.id) || (original?.text === item.text && original.id) || `#${index + 1}`;
+        return detailEntry(id, excerpt(item.text), '', width, `context:directive:${id}`);
+      })] : []),
     ...(working.length ? [blank, section(tr('工作材料索引'), width, 'context:working', tr('{0} 条', working.length)),
       ...working.flatMap(item => detailEntry(item.label, '', `/artifact ${item.artifactId}${item.stale ? tr('  已失效') : ''}`,
         width, `context:working:${item.id}`, item.stale ? 'warning' : 'accent'))] : []),
@@ -524,6 +536,8 @@ const helpSections = localized((): { title: string; entries: [string, string][] 
     ['/export', tr('导出对话与变更记录')],
   ] },
   { title: tr('运行与上下文'), entries: [
+    ['/speed auto|fast|ultrafast', tr('推理速度（加速可能额外收费）')], ['/persistent on|off|native', tr('CLI 持久推理（最长 24 小时）')],
+    ['/goal ' + tr('[目标或操作]'), tr('持续推进目标，按验收结果自动续跑')], ['/goal status|pause|resume|stop', tr('查看、暂停、继续或停止目标')],
     ['/continue', tr('从现场继续')], [tr('/jobs [任务ID]'), tr('打开运行中面板或任务详情')],
     [tr('Delete / /stop <任务ID>'), tr('停止后台任务')], ['O / E', tr('查看任务的完整标准输出或标准错误，←→ 翻页')],
     ['/btw', tr('打开侧聊，查看主线程动态')], ['/btw ' + tr('[问题]'), tr('直接向侧聊提问')],

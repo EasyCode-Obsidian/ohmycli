@@ -28,6 +28,28 @@ function setup(context: TestContext, generate?: Provider['generate'], options: P
   return { ...sample, controller, btw: controller.btw, addons: extensions.addons };
 }
 
+test('title generation and BTW do not inherit main-thread speed or persistent reasoning', async context => {
+  const sample = fixture([], { provider: 'responses', speedMode: 'ultrafast', persistentReasoning: true, reasoningEffort: 'max' });
+  const extensions = new Extensions(sample.store.locations);
+  const seen: unknown[] = [];
+  const controller = new AgentController(sample.store, sample.config, config => ({
+    identity: sample.provider.identity, kind: 'responses',
+    async generate(request) {
+      const purpose = request.purpose ?? (request.cacheKey?.startsWith('btw:') ? 'btw' : request.system.startsWith('Write one short') ? 'title' : 'main');
+      seen.push([purpose, config.speedMode, config.persistentReasoning, config.reasoningEffort]);
+      if (purpose === 'review') return reply(JSON.stringify({ status: 'complete', checks: [{ criterion: 'review', met: true, evidence: 'Review' }], reason: 'Done' }));
+      return reply('Review', [], 'responses');
+    },
+  }), sample.session.id, { extensions });
+  context.after(async () => { await controller.close(); await extensions.close(); sample.close(); });
+  controller.submit('Review the report');
+  assert.throws(() => controller.updateSettings({ persistentReasoning: false }), { code: 'SESSION_BUSY' });
+  await controller.waitForIdle();
+  controller.btw.open();
+  await controller.btw.ask('What happened?');
+  assert.deepEqual(seen, [['main', 'ultrafast', true, 'max'], ['review', 'ultrafast', true, 'max'], ['title', 'auto', false, ''], ['btw', 'auto', false, '']]);
+});
+
 test('BTW and the main thread stream concurrently; an explicit notice steers once at the existing tool boundary', async context => {
   const started = deferred<void>();
   const finishMain = deferred<ModelReply>();

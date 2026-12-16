@@ -2,7 +2,6 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {fixture} from './helpers.js';
 import {createRequire} from 'node:module';
-import {join} from 'node:path';
 
 test('extensionless require preloads a regular .js before a same-name directory, but after an exact file',t=>{
  const f=fixture();t.after(()=>f.close());
@@ -24,10 +23,10 @@ test('extensionless require preloads a regular .js before a same-name directory,
  for(const path of ['exact','exact.js','folder.js','folder/index.js','trailing.js','onlycjs.cjs','onlyts.ts','secrets.js','esm.js','main.js','启动.js'])
   ws.write('src/'+path,'module.exports={run:1};',null);
  for(const path of ['main.json','onlyjson.json'])ws.write('src/'+path,'{}',null);
- const resolve=createRequire(join(f.root,'src/index.cjs')).resolve;
- assert.equal(resolve('./main'),join(f.root,'src/main.js'));
- assert.equal(resolve('./exact'),join(f.root,'src/exact'));
- assert.equal(resolve('./folder'),join(f.root,'src/folder.js'));
+ const resolve=createRequire(ws.path('src/index.cjs')).resolve;
+ assert.equal(resolve('./main'),ws.path('src/main.js'));
+ assert.equal(resolve('./exact'),ws.path('src/exact'));
+ assert.equal(resolve('./folder'),ws.path('src/folder.js'));
  f.harness.context.primeFiles('Inspect src/index.cjs');
  const request=f.harness.context.prepare(f.session,f.harness.tools.definitions()).request;
  const notice=request.items.find(i=>i.kind==='notice'&&i.text.startsWith('Harness file evidence'));

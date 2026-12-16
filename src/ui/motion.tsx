@@ -42,7 +42,7 @@ export function elapsedLabel(ms: number): string {
 /** Only this small leaf rerenders on ticks. Animation never reloads history or calls a model. */
 export function ActivityIndicator({ state, animated, queued = 0, background = false }: { state?: ActivityState | undefined; animated: boolean; queued?: number; background?: boolean }) {
   const [now, setNow] = useState(Date.now);
-  const active = state && ['thinking', 'streaming', 'tool'].includes(state.phase);
+  const active = state && ['thinking', 'streaming', 'tool', 'review'].includes(state.phase);
   useEffect(() => {
     setNow(Date.now());
     if (active) {
@@ -60,7 +60,7 @@ export function ActivityIndicator({ state, animated, queued = 0, background = fa
   if (state.phase === 'done') return now - state.startedAt < 1600 ? <Text color={palette.success}>{tr('✓ 本轮结束  ')}{elapsed}{suffix}</Text> : null;
   if (state.phase === 'interrupted') return <Text color={palette.warning}>{tr('已中断  ')}<Text color={palette.muted}>{elapsed}{suffix}</Text></Text>;
   if (state.phase === 'error') return <Text color={palette.error}>{tr('请求未完成  ')}<Text color={palette.muted}>{elapsed}{suffix}</Text></Text>;
-  const label = state.phase === 'thinking' ? tr('思考中') : state.phase === 'streaming' ? tr('回复中') : toolSummary(state.toolName ?? 'tool', state.arguments ?? '{}');
+  const label = state.phase === 'review' ? tr('目标验收') : state.phase === 'thinking' ? tr('思考中') : state.phase === 'streaming' ? tr('回复中') : toolSummary(state.toolName ?? 'tool', state.arguments ?? '{}');
   const activity = state.phase === 'streaming' ? palette.assistantTitle : state.phase === 'tool' ? palette.info : palette.accent;
   const detail = state.phase === 'thinking' ? suffix : `  ${elapsed}${suffix}`;
   return <Text color={activity} wrap="truncate-end"><Text bold>{spinnerFrame(now - state.startedAt, animated)}</Text> {background ? tr('后台 ') : ''}{label}<Text color={palette.muted}>{detail}</Text></Text>;

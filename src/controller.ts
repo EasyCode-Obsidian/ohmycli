@@ -2,12 +2,14 @@ import { mkdirSync, writeFileSync, existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { setImmediate as yieldImmediate } from 'node:timers/promises';
 import { Harness, usageCost } from './harness.js';
+import { haltGoal, validateGoal, type GoalCommand, type GoalRun } from './goals.js';
 import { BtwAddon } from './addons/btw.js';
 import { BackgroundTasks } from './background.js';
 import { Store, digest, initialSessionTitle } from './store.js';
 import { adjustInputCeiling, apiEndpoint, configSchema, saveWorkspaceSettings, switchedProviderDefaults, type Config } from './config.js';
 import { ModelInterfaces, configuredApiKey, modelSettings, withModelInterface, type CheckModelInterface, type ModelInterfaceInput, type ModelSettings } from './model-interfaces.js';
 import { createProvider, providerIdentity } from './provider.js';
+import { auxiliaryModes, validateModes } from './model-modes.js';
 import { redactSecrets, terminalText } from './security.js';
 import { TokenCounter } from './tokens.js';
 import { HarnessError, type ContextRequest, type Provider, type RunEvent, type Session } from './types.js';
@@ -23,17 +25,18 @@ import { readPermissions, savePermissions } from './permissions/policy.js';
 
 export type EditableSettings = Pick<Config, 'language' | 'storageScope' | 'uiAnimations' | 'uiCompactMessages' | 'uiMouse' | 'uiScrollLines' | 'uiMaxWidth' | 'uiAssistantName' | 'uiUserName' |
   'provider' | 'model' | 'baseURL' | 'apiKeyEnv' | 'stream' | 'requestTimeoutMs' | 'reasoningEffort' | 'streamRetries' |
+  'speedMode' | 'persistentReasoning' | 'persistentBackend' | 'claudeAdaptiveThinking' |
   'chatStreamUsage' | 'chatTokenLimit' | 'strictTools' | 'promptCacheKey' | 'promptCacheScope' | 'promptCacheBreakpoints' |
   'minContextTokens' | 'maxContextTokens' | 'modelContextTokens' | 'maxOutputTokens' | 'maxRunInputTokens' | 'contextBudgetMode' |
   'softContextTokens' | 'contextReserveTokens' | 'workingSetTokens' | 'autoCompact' | 'compressionThreshold' |
   'lazyTools' | 'webSearch' | 'preloadFiles' | 'contextAssembly' | 'backgroundTimeoutMs' | 'permissionMode' | 'promptCacheTTL' |
   'uiChatWidth' | 'uiExpandedWidth' | 'uiProseWidth' | 'uiEditorRows' | 'uiRememberSidebar' | 'uiSidebarHidden'>;
 
-const providerOptions = ['provider', 'baseURL', 'model', 'apiKeyEnv', 'stream', 'requestTimeoutMs', 'maxOutputTokens'] as const;
+const providerOptions = ['provider', 'baseURL', 'model', 'apiKeyEnv', 'stream', 'requestTimeoutMs', 'maxOutputTokens', 'persistentReasoning', 'persistentBackend'] as const;
 const providerChanged = (previous: Config, next: Config): boolean => providerOptions.some(key => previous[key] !== next[key]);
 
 export interface ActivityState {
-  phase: 'thinking' | 'streaming' | 'tool' | 'done' | 'interrupted' | 'error';
+  phase: 'thinking' | 'streaming' | 'tool' | 'review' | 'done' | 'interrupted' | 'error';
   startedAt: number;
   runStartedAt: number;
   endedAt?: number;
@@ -67,7 +70,7 @@ export class AgentController {
   readonly questions = new Questions(() => this.notify(true,false));
   readonly approvals = new Approvals(() => this.notify(true, false));
   readonly extensions: Extensions | undefined;
-  readonly btw = new BtwAddon(this, () => this.provider(this.config), changed => {
+  readonly btw = new BtwAddon(this, () => this.provider({ ...this.config, ...auxiliaryModes }), changed => {
     if (!this.closed) this.notify(true, changed);
   });
   private listeners = new Set<() => void>();
@@ -161,6 +164,10 @@ export class AgentController {
       this.liveText.set(event.sessionId, ''); this.activity.set(event.sessionId, tr('模型响应中 · 第 {0} 轮', event.round));
       this.progress.set(event.sessionId, { phase: 'thinking', startedAt: now, runStartedAt });
     }
+    if (event.type === 'review') {
+      this.activity.set(event.sessionId, tr('目标验收'));
+      this.progress.set(event.sessionId, { phase: 'review', startedAt: now, runStartedAt });
+    }
     if (event.type === 'tool_start') {
       this.activity.set(event.sessionId, tr('正在执行 {0}', event.name));
       this.progress.set(event.sessionId, { phase: 'tool', startedAt: now, runStartedAt, toolName: event.name, arguments: event.arguments });
@@ -184,14 +191,33 @@ export class AgentController {
     if (!this.activeId) void this.start(session.id);
     return queued.id;
   }
-  private async start(id: string): Promise<void> {
+  goal(command: GoalCommand): void {
+    const session = this.session();
+    if (command.action === 'status') return;
+    if (command.action === 'start' || command.action === 'resume') {
+      if (this.activeId) throw new HarnessError('SESSION_BUSY', tr('已有任务运行，可直接输入补充指令'));
+      if (session.archived) throw new HarnessError('SESSION_ARCHIVED', tr('先恢复此会话再发送消息'));
+      validateGoal(session, command.action);
+      this.harness();
+      this.paused.delete(session.id);
+      void this.start(session.id, command);
+      return;
+    }
+    const running = session.goal?.status === 'running' && this.activeId === session.id;
+    haltGoal(session, command.action);
+    this.store.saveSession(session);
+    if (running) this.interrupt();
+    else { this.lastError = null; this.progress.delete(session.id); }
+    this.notify();
+  }
+  private async start(id: string, goal?: GoalRun): Promise<void> {
     if (this.activeId || this.closed) return;
     this.activeId = id; this.aborter = new AbortController(); this.lastError = null;
     const task = (async () => {
       let completed: Session | undefined;
       try {
         const harness = this.harness(id);
-        await harness.run(null, { signal: this.aborter!.signal, onEvent: this.event });
+        await harness.run(goal?.text ?? null, { signal: this.aborter!.signal, onEvent: this.event, ...(goal ? { goal: goal.action } : {}) });
         completed = harness.session;
       }
       catch (error) { this.paused.add(id); this.lastError = this.aborter?.signal.aborted ? null : redactSecrets(error instanceof Error ? error.message : String(error)); }
@@ -278,7 +304,7 @@ export class AgentController {
       }),
       items: [], tools: [],
     };
-    const provider = this.provider({ ...config, maxOutputTokens: Math.min(config.maxOutputTokens ?? 512, 512), promptCacheBreakpoints: 'off' });
+    const provider = this.provider({ ...config, ...auxiliaryModes, maxOutputTokens: Math.min(config.maxOutputTokens ?? 512, 512), promptCacheBreakpoints: 'off' });
     const startedAt = performance.now();
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(config.requestTimeoutMs)]);
     const reply = await provider.generate(request, undefined, requestSignal);
@@ -336,6 +362,10 @@ export class AgentController {
     this.notify(true, false);
   }
   updateSettings(changes: Partial<EditableSettings>): void {
+    if (this.activeId && ['speedMode', 'persistentReasoning', 'persistentBackend', 'claudeAdaptiveThinking', 'reasoningEffort'].some(key => key in changes)) {
+      throw new HarnessError('SESSION_BUSY', tr('请在任务结束后切换模型模式。'));
+    }
+    validateModes(changes.provider ?? this.config.provider, changes);
     if (changes.permissionMode && (this.activeId || this.approvals.pending)) throw new HarnessError('SESSION_BUSY', tr('请在任务结束后切换权限模式。'));
     const defaults = changes.provider ? switchedProviderDefaults(this.config.provider, changes.provider) : {};
     const settings = adjustInputCeiling(this.config, { ...defaults, ...changes });

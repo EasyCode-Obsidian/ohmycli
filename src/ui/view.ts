@@ -187,6 +187,13 @@ export function timeline(events: ConversationEvent[], width: number, expanded: b
       result.push(...prefixedLines(tr('响应未完成：{0}', (event.data as { message: string }).message), width, width >= 8 ? '! ' : '', 'error', key));
       continue;
     }
+    if (event.kind === 'goal_review') {
+      flushAssistant();
+      const review = event.data as { completed: boolean; reason: string };
+      result.push(...lines(review.completed ? tr('目标验收通过') : tr('验收未通过，继续执行：{0}', review.reason),
+        width, review.completed ? 'success' : 'info', key));
+      continue;
+    }
     if (event.kind === 'checkpoint' && expanded) {
       flushAssistant();
       result.push(...lines(tr('  上下文阶段 {0}', (event.data as { epoch: number }).epoch), width, 'muted'));

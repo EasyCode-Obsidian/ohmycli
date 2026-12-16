@@ -9,6 +9,7 @@ import { permissionMode, readPermissions, savePermissions, type PermissionMode }
 import { registerApiKey, terminalText } from './security.js';
 import { type ScopePaths } from './scopes.js';
 import { HarnessError, providerKinds } from './types.js';
+import { auxiliaryModes } from './model-modes.js';
 import { truncateCells } from './ui/layout.js';
 
 type Option = { value: string; label: string };
@@ -61,7 +62,7 @@ function interactivePrompt(label: string, initial = '', options: Option[] = [], 
 
 async function verify(config: Config, key: string | null): Promise<void> {
   const { createProvider } = await import('./provider.js');
-  const provider = createProvider({ ...config, stream: false, streamRetries: 0, requestTimeoutMs: Math.min(config.requestTimeoutMs, 30000) }, key);
+  const provider = createProvider({ ...config, ...auxiliaryModes, stream: false, streamRetries: 0, requestTimeoutMs: Math.min(config.requestTimeoutMs, 30000) }, key);
   const answer = await provider.generate({ system: 'Reply with OK.', snapshot: '{}', items: [{ kind: 'user', text: 'OK?' }], tools: [] });
   if (!answer.text.trim()) throw new HarnessError('SETUP_TEST', tr('模型没有返回正文。'));
   print(tr('✓ 模型连接成功'));

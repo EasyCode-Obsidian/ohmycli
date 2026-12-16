@@ -6,6 +6,8 @@ import { Store, digest, newId } from './store.js';
 import { TokenCounter } from './tokens.js';
 import { excludedFromDiscovery, Workspace } from './workspace.js';
 import { chatMessages, responsesInput } from './provider.js';
+import { nativePersistent, turnDeadline } from './model-modes.js';
+import { goalDirective, goalReminder } from './goals.js';
 import { claudeTools } from './provider-claude.js';
 import { geminiTools } from './provider-gemini.js';
 import { HarnessError, type CacheTrace, type ContextBudget, type ContextBreakdown, type ContextRequest, type Session, type ToolCall, type ToolDefinition, type TurnItem, type WorkingEntry } from './types.js';
@@ -587,7 +589,7 @@ export class ContextManager {
   system(session?: Session): string {
     const prompt = session && this.lightweight(session) ? this.general : this.prompt;
     if (session) session.promptVersion = `${prompt.version}:${prompt.hash.slice(0, 12)}`;
-    return prompt.text;
+    return prompt.text + goalDirective(session?.goal);
   }
   private syncGuidance(session: Session): void {
     const rootGuidance = this.workspace.guidanceFor('.');
@@ -632,7 +634,7 @@ export class ContextManager {
     if (cached !== undefined) return cached;
     const { provider } = this.config;
     const stub = { system: '', snapshot: '', items: [item], tools: [] };
-    const items = provider === 'responses' ? responsesInput(stub).slice(2)
+    const items = provider === 'responses' ? responsesInput(stub, false, nativePersistent(this.config)).slice(2)
       : provider === 'chat' ? chatMessages(stub).slice(2)
       : item.kind === 'assistant' ? item.reply.replay : [item.kind === 'notice' ? { ...item, text: modelText(item) } : item];
     const count = this.tokens.count(items) + items.length * 8;
@@ -645,6 +647,7 @@ export class ContextManager {
     if (request.snapshot && this.snapshotTokens?.text !== request.snapshot) this.snapshotTokens = { text: request.snapshot, count: this.tokens.count(request.snapshot) };
     if (this.systemTokens?.text !== request.system) this.systemTokens = { text: request.system, count: this.tokens.count(request.system) };
     return this.systemTokens.count + (request.snapshot ? this.snapshotTokens!.count : 0) + toolCount.wire
+      + (request.reasoningDeadline ? this.tokens.count(request.reasoningDeadline) + 8 : 0)
       + request.items.reduce((sum, item) => sum + this.itemTokens(item), 0) + 64;
   }
   private toolsTokens(tools: ToolDefinition[]): { wire: number; display: number } {
@@ -654,7 +657,8 @@ export class ContextManager {
       const wire = provider === 'claude' ? claudeTools(tools) : provider === 'gemini' ? geminiTools(tools)
         : tools.map(tool => provider === 'responses' ? { type: 'function', ...tool, strict: strictTools }
           : { type: 'function', function: { ...tool, strict: strictTools } });
-      cached = { strict: this.config.strictTools, wire: this.tokens.count(wire), display: this.tokens.count(tools) };
+      const clock = nativePersistent(this.config) ? this.tokens.count({ type: 'clock' }) : 0;
+      cached = { strict: this.config.strictTools, wire: this.tokens.count(wire) + clock, display: this.tokens.count(tools) + clock };
       this.toolCounts.set(tools, cached);
     }
     return cached;
@@ -882,6 +886,7 @@ export class ContextManager {
     }
     const active = this.store.activeMemories(session.id);
     const mandatory = {
+      ...(session.goal?.status === 'running' && session.goal.instructionIds.length ? { goalAtCheckpoint: goalReminder(session, this.tokens) } : {}),
       activeUserDirectives: session.instructions.filter(instruction => instruction.active)
         .map(instruction => dialogue ? { text: instruction.text } : instruction),
       task: session.state,
@@ -1074,9 +1079,12 @@ export class ContextManager {
       }
     }
     const snapshot = JSON.stringify(base);
-    const total = this.requestTokens({ system, snapshot, items: retained, tools: this.tools }) + guidanceTokens;
+    const deadline = nativePersistent(this.config) ? turnDeadline(session.frame) : undefined;
+    const carry = deadline && !turnDeadline({ items: retained }) ? { reasoningDeadline: deadline } : {};
+    const total = this.requestTokens({ system, snapshot, items: retained, tools: this.tools, ...carry }) + guidanceTokens;
     policy = planContextBudget(this.config, { required, evidence: 0, current: total }, policy);
     session.frame = { epoch: session.frame.epoch + 1, snapshot, items: retained, checkpointRequested: false, checkpointReason: '', seenInvalidations: [], budget: policy,
+      ...carry,
       ...(session.frame.toolNames ? { toolNames: session.frame.toolNames } : {}),
       ...(session.frame.toolProfile ? { toolProfile: session.frame.toolProfile } : {}),
       ...(session.frame.rangeEditsEnabled ? {rangeEditsEnabled:true} : {}) };
@@ -1207,6 +1215,7 @@ export class ContextManager {
     const verificationHints = [...this.pendingVerificationHints];
     this.preloadVerification(session);
     const request: ContextRequest = { system: this.system(session), snapshot: session.frame.snapshot, items: session.frame.items, tools: filteredTools,
+      ...(nativePersistent(this.config) && session.frame.reasoningDeadline ? { reasoningDeadline: session.frame.reasoningDeadline } : {}),
       cacheKey: this.config.promptCacheScope === 'session' ? `ohmycli:${session.id}` : `ohmycli:workspace:${digest(this.workspace.root).slice(0, 24)}` };
     let estimatedTokens = this.requestTokens(request);
     const previousBudget = session.frame.budget ?? this.currentBudget(session);
@@ -1249,6 +1258,7 @@ export class ContextManager {
         required: this.tokens.count({ activeUserDirectives: snapshot.activeUserDirectives, task: snapshot.task, pinnedMemories: snapshot.pinnedMemories ?? [] }) };
     }
     const required = this.snapshotCounts.required;
+    const deadlineTokens = request.reasoningDeadline ? this.tokens.count(request.reasoningDeadline) + 8 : 0;
     for (const item of session.frame.items) {
       if (item.kind !== 'tool' && item.kind !== 'notice') continue;
       if (item.text.includes('"contentFrom":')) plan.trace.references++;
@@ -1257,7 +1267,7 @@ export class ContextManager {
     plan.trace.stale = session.working.filter(entry => entry.stale).length;
     const breakdown: ContextBreakdown = { system: this.tokens.count(request.system), tools: this.toolsTokens(filteredTools).display, required,
       assembly: plan.trace,
-      working: Math.max(0, this.snapshotCounts.total - required), history: session.frame.items.reduce((sum, item) => sum + this.itemTokens(item), 0),
+      working: Math.max(0, this.snapshotCounts.total - required), history: session.frame.items.reduce((sum, item) => sum + this.itemTokens(item), deadlineTokens),
       total: estimatedTokens, softLimit: policy.softLimitTokens, hardLimit: policy.effectiveMaxTokens, budget: policy };
     return { request, estimatedTokens, breakdown, cache: this.traceCache(request, commitCacheTrace), fullHistoryEstimate: this.requestTokens({ ...request, snapshot: '', items: [] }) + this.store.historyTokenEstimate(session.id) };
   }

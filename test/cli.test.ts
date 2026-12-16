@@ -19,7 +19,7 @@ async function invoke(args: string[], root: string) {
   return exec(process.execPath, ['--import', 'tsx', cli, ...args, '--workspace', root], {
     cwd, windowsHide: true, timeout: 10000, maxBuffer: 2 * 1024 * 1024,
     env: { ...process.env, LC_ALL: 'zh_CN.UTF-8', OHMYCLI_LANGUAGE: '', OPENAI_API_KEY: '', OHMYCLI_MODEL: '', OHMYCLI_PROVIDER: '', OPENAI_BASE_URL: '',
-      OHMYCLI_HOME: join(root, 'test-user-data'), OHMYCLI_STORAGE_SCOPE: '' },
+      OHMYCLI_HOME: join(root, 'test-user-data'), OHMYCLI_STORAGE_SCOPE: '', OHMYCLI_SPEED: '', OHMYCLI_PERSISTENT_REASONING: '' },
   });
 }
 
@@ -54,6 +54,82 @@ test('CLI help, init and schema inspection work without a model key', async t =>
   await invoke(['config', 'set', 'webSearch', 'false'], f.root);
   assert.doesNotMatch((await invoke(['tools'], f.root)).stdout, /web_search|web_open/);
   assert.ok(!('profile' in JSON.parse((await invoke(['config'], f.root)).stdout)));
+});
+
+test('model flags are temporary, protocol-aware and override saved workspace preferences', async context => {
+  const sample = fixture();
+  context.after(() => sample.close());
+  const settings = async (...args: string[]) => JSON.parse((await invoke(['config', ...args], sample.root)).stdout);
+  const temporary = await settings('--ultrafast', '--persistent', '--effort', 'max');
+  assert.equal(temporary.speedMode, 'ultrafast');
+  assert.equal(temporary.persistentReasoning, true);
+  assert.equal(temporary.reasoningEffort, 'max');
+  assert.equal((await settings()).speedMode, 'auto');
+  await invoke(['config', 'set', 'persistentReasoning', 'true'], sample.root);
+  const override = await settings('--fast', '--no-persistent');
+  assert.equal(override.persistentReasoning, false);
+  assert.equal(override.speedMode, 'fast');
+  assert.equal((await settings()).persistentReasoning, true);
+  await assert.rejects(settings('--fast', '--speed', 'auto'), /INVALID_MODE/);
+  await assert.rejects(settings('--provider', 'claude', '--ultrafast'), /UNSUPPORTED_MODE/);
+  assert.equal((await settings('--provider', 'chat', '--persistent')).persistentBackend, 'cli');
+  assert.equal((await settings('--native-persistent')).persistentBackend, 'native');
+  await assert.rejects(settings('--provider', 'chat', '--native-persistent'), /UNSUPPORTED_MODE/);
+  await assert.rejects(settings('--persistent', '--native-persistent'), /INVALID_MODE/);
+  await assert.rejects(settings('--provider', 'gemini', '--fast'), /UNSUPPORTED_MODE/);
+  const doctor = JSON.parse((await invoke(['doctor', '--provider', 'claude', '--speed', 'fast'], sample.root)).stdout);
+  assert.equal(doctor.speedMode, 'fast');
+  assert.equal(doctor.persistentReasoning, true);
+  assert.equal(doctor.persistentBackend, 'cli');
+});
+
+test('goal CLI preserves blocked work across processes, resumes with steering and prints only verified output', async context => {
+  const sample = fixture();
+  context.after(() => sample.close());
+  let count = 0;
+  const server = createServer(async (request, response) => {
+    request.resume();
+    count++;
+    const content = count % 2 ? count === 1 ? 'draft' : 'report: 100' : JSON.stringify({
+      status: count === 2 ? 'blocked' : 'complete', reason: count === 2 ? 'need totals' : 'verified',
+      checks: [{ criterion: 'totals', met: count === 4, evidence: count === 2 ? 'missing' : '100' }],
+    });
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content } }] }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  context.after(() => { server.close(); server.closeAllConnections(); });
+  const endpoint = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/v1';
+  const args = ['--provider', 'chat', '--model', 'test', '--base-url', endpoint, '--no-stream'];
+  await assert.rejects(invoke(['goal', 'Create a report', ...args], sample.root), /GOAL_BLOCKED/);
+  const id = sample.store.sessions().find(row => row.id !== sample.session.id)!.id;
+  const status = () => invoke(['goal', 'status', '--session', id], sample.root);
+  assert.match((await status()).stdout, /need totals/);
+  const resumed = await invoke(['goal', 'resume', 'Total is 100', '--session', id, ...args], sample.root);
+  assert.equal(resumed.stdout.trim(), 'report: 100');
+  assert.match((await status()).stdout, /已完成/);
+  assert.equal(count, 4);
+});
+
+test('a second CLI can pause an in-flight goal without taking over its workspace or starting a second worker', async context => {
+  const sample = fixture();
+  context.after(() => sample.close());
+  let notify!: () => void;
+  const started = new Promise<void>(resolve => { notify = resolve; });
+  const server = createServer(request => { request.resume(); notify(); });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  context.after(() => { server.close(); server.closeAllConnections(); });
+  const endpoint = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/v1';
+  const worker = invoke(['goal', 'Review totals', '--provider', 'chat', '--model', 'test', '--base-url', endpoint, '--no-stream'], sample.root);
+  const interrupted = assert.rejects(worker, /GOAL_INTERRUPTED/);
+  await Promise.race([started, interrupted]);
+  const id = sample.store.sessions().find(row => row.id !== sample.session.id)!.id;
+  assert.match((await invoke(['goal', 'pause', '--session', id], sample.root)).stdout, /pause/);
+  await interrupted;
+  assert.equal(sample.store.getSession(id).goal?.status, 'paused');
+  assert.equal(sample.store.runs(id).length, 1);
+  await invoke(['goal', 'stop', '--session', id], sample.root);
+  assert.equal(sample.store.getSession(id).goal?.status, 'stopped');
 });
 
 test('CLI budget accepts K/M ranges and reports output reservations without an API request', async t => {

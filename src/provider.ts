@@ -6,6 +6,7 @@ import { toResponseInputItems } from 'openai/lib/responses/ResponseInputItems';
 import { setTimeout as delay, setImmediate as yieldImmediate } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { defaultBaseURL, type Config } from './config.js';
+import { activeModes, deadlineExceeded, deadlineItem, nativePersistent, remainingReasoningMs, speedReport, turnDeadline } from './model-modes.js';
 import { ClaudeProvider } from './provider-claude.js';
 import { GeminiProvider } from './provider-gemini.js';
 import { providerConnection } from './provider-connection.js';
@@ -14,6 +15,7 @@ import { HarnessError, type ContextRequest, type JsonObject, type ModelReply, ty
 export { providerIdentity } from './provider-connection.js';
 
 function incompleteResponse(response: OpenAI.Responses.Response, limit: number | null): HarnessError {
+  if (response.incomplete_details?.reason === 'reasoning_deadline_exceeded') return deadlineExceeded();
   if (response.incomplete_details?.reason === 'max_output_tokens') {
     const detail = limit === null ? tr('本次未指定输出上限，请检查模型或网关限制') : tr('可在「模型与请求」调高或清空单次输出上限（当前 {0}）', limit);
     return new HarnessError('INCOMPLETE_RESPONSE', tr('已达输出限制（max_output_tokens）。{0}。本轮工具未执行。', detail));
@@ -22,17 +24,28 @@ function incompleteResponse(response: OpenAI.Responses.Response, limit: number |
   return new HarnessError('INCOMPLETE_RESPONSE', detail ? `Model response did not complete: ${JSON.stringify(detail)}` : `Response status: ${response.status}`);
 }
 
-export function responsesInput(request: ContextRequest, breakpoints = false): OpenAI.Responses.ResponseInput {
+const clockItems = new Set(['reasoning_deadline', 'clock_call', 'clock_call_output', 'current_time_reminder']);
+
+export function responsesInput(request: ContextRequest, breakpoints = false, persistent = true): OpenAI.Responses.ResponseInput {
   const text = (value: string): string | OpenAI.Responses.ResponseInputText[] => breakpoints
     ? [{ type: 'input_text', text: value, prompt_cache_breakpoint: { mode: 'explicit' } }] : value;
   const input: OpenAI.Responses.ResponseInput = [
     { role: 'developer', content: text(request.system) },
     { role: 'user', content: `Harness context data:\n${request.snapshot}` },
   ];
+  if (persistent && request.reasoningDeadline) input.push(request.reasoningDeadline);
   for (const item of request.items) {
     if (item.kind === 'guidance') input.push({ role: 'developer', content: text(item.text) });
     else if (item.kind === 'user' || item.kind === 'notice') input.push({ role: 'user', content: modelText(item) });
-    else if (item.kind === 'assistant') input.push(...item.reply.replay as unknown as OpenAI.Responses.ResponseInput);
+    else if (item.kind === 'assistant') {
+      const replay = item.reply.replay as unknown as OpenAI.Responses.ResponseInput;
+      for (const entry of replay) {
+        if (!persistent && entry.type && clockItems.has(entry.type)) continue;
+        if (entry.type === 'configuration_update' && (persistent ? entry.reasoning?.effort != null : entry.reasoning?.experimental?.persistent)) {
+          if (entry.text) input.push({ type: 'configuration_update', text: entry.text });
+        } else input.push(entry);
+      }
+    }
     else if (item.kind === 'tool') input.push({ type: 'function_call_output', call_id: item.callId, output: text(item.text) });
   }
   return input;
@@ -151,6 +164,7 @@ export class OpenAIProvider implements Provider {
         const unsupported = /not supported|unsupported|unknown parameter|unrecognized|not permitted/i.test(message);
         const parameterRejected = error instanceof OpenAI.APIError && (error.status === 400 || error.status === 422 || error.status === undefined && unsupported)
           || error instanceof HarnessError && ['PROVIDER_ERROR', 'INCOMPLETE_RESPONSE'].includes(error.code) && unsupported;
+        if (nativePersistent(this.config) && request.purpose !== 'review' && !(error instanceof OpenAI.APIError && parameterRejected)) throw error;
         if (!streamed && this.cacheBreakpoints() && parameterRejected && /prompt_cache_(?:options|breakpoint)/i.test(message)) {
           this.breakpointsRejected = true; this.rememberCompatibility(); continue;
         }
@@ -182,24 +196,30 @@ export class OpenAIProvider implements Provider {
   }
   private async responses(request: ContextRequest, onText?: (text: string) => void, signal?: AbortSignal, onSummary?: (summary: string) => void): Promise<ModelReply> {
     const started = performance.now();
+    const { speedMode } = activeModes(this.config);
+    const persistentReasoning = nativePersistent(this.config) && request.purpose !== 'review';
+    const previousDeadline = persistentReasoning ? turnDeadline(request) : undefined;
+    const options = { ...(signal ? { signal } : {}), ...(persistentReasoning ? { timeout: remainingReasoningMs(previousDeadline?.deadline), maxRetries: 0 } : {}) };
     const timings: NonNullable<ModelReply['streamTimings']> = {firstEventMs:null,firstTextMs:null,firstArgumentsMs:null,lastTextMs:null,lastArgumentsMs:null,lastContentMs:null,completedMs:null,streamEndMs:null};
     const gaps = {eventCount:0,contentDeltas:0,maxEventGapMs:null as number|null,maxContentGapMs:null as number|null};
     let lastEventMs: number | null = null;
     let firstTokenMs: number | null = null;
     const mark = (): void => { firstTokenMs ??= performance.now() - started; };
     const body: OpenAI.Responses.ResponseCreateParamsNonStreaming = {
-      model: this.config.model, input: responsesInput(request, this.cacheBreakpoints()), store: false,
+      model: this.config.model, input: responsesInput(request, this.cacheBreakpoints(), persistentReasoning), store: false,
+      ...(speedMode !== 'auto' ? { service_tier: speedMode } : {}),
       include: ['reasoning.encrypted_content'],
       ...(this.config.maxOutputTokens !== null ? { max_output_tokens: this.config.maxOutputTokens } : {}),
-      tools: this.tools(request).responses,
+      ...(request.purpose === 'review' ? {} : { tools: persistentReasoning ? [...this.tools(request).responses, { type: 'clock' as const }] : this.tools(request).responses }),
       ...(this.cacheBreakpoints() ? { prompt_cache_options: { mode: 'implicit' as const } } : {}),
-      ...(this.config.reasoningEffort ? { reasoning: { effort: this.config.reasoningEffort as ReasoningEffort } } : {}),
+      ...(persistentReasoning ? { reasoning: { experimental: { persistent: { deadline: '24h' } } } }
+        : this.config.reasoningEffort ? { reasoning: { effort: this.config.reasoningEffort as ReasoningEffort } } : {}),
       ...this.cacheKeyParam(request),
     };
     let response: OpenAI.Responses.Response | undefined;
     let summary = '';
     if (this.config.stream) {
-      const stream = await this.client.responses.create({ ...body, stream: true }, signal ? { signal } : {});
+      const stream = await this.client.responses.create({ ...body, stream: true }, options);
       for await (const event of stream) {
         const elapsed = performance.now() - started;
         gaps.eventCount++;
@@ -233,7 +253,7 @@ export class OpenAIProvider implements Provider {
       timings.gaps = gaps;
       if (!response) throw new HarnessError('INCOMPLETE_RESPONSE', 'Response stream ended without response.completed; no tools were executed', true);
     } else {
-      response = await this.client.responses.create(body, signal ? { signal } : {});
+      response = await this.client.responses.create(body, options);
     }
     if (response.status !== 'completed') throw incompleteResponse(response, this.config.maxOutputTokens);
     const text = response.output.filter(item => item.type === 'message').flatMap(item => item.content)
@@ -243,10 +263,17 @@ export class OpenAIProvider implements Provider {
       .flatMap(item => item.summary ?? []).filter(part => part.type === 'summary_text' && typeof part.text === 'string')
       .map(part => part.text).join('\n').slice(-4096) || summary;
     const calls = response.output.filter(item => item.type === 'function_call').map(item => ({ id: item.call_id, name: item.name, arguments: item.arguments }));
+    const replay = toResponseInputItems(response.output) as unknown as JsonObject[];
+    const inference = speedReport(speedMode, response.service_tier);
+    if (persistentReasoning) {
+      inference.deadline = (deadlineItem(replay) ?? previousDeadline)?.deadline ?? null;
+      if (calls.length && !inference.deadline) throw new HarnessError('PERSISTENT_UNCONFIRMED', tr('服务端未返回持久推理截止时间，本轮工具未执行。请检查模型支持或关闭持久推理。'));
+    }
     const details = response.usage?.input_tokens_details as { cached_tokens?: number; cache_write_tokens?: number } | undefined;
     return {
       ...(reasoningSummary ? { reasoningSummary } : {}),
-      text, calls, replay: toResponseInputItems(response.output) as unknown as JsonObject[], firstTokenMs,
+      text, calls, replay, firstTokenMs,
+      ...(persistentReasoning || speedMode !== 'auto' ? { inference } : {}),
       ...(this.config.stream ? {streamTimings:timings} : {}),
       usage: { reported: response.usage != null, inputTokens: response.usage?.input_tokens ?? 0, outputTokens: response.usage?.output_tokens ?? 0,
         reasoningTokens: response.usage?.output_tokens_details?.reasoning_tokens ?? null, cacheReadReported: typeof details?.cached_tokens === 'number',
@@ -255,11 +282,14 @@ export class OpenAIProvider implements Provider {
   }
   private async chat(request: ContextRequest, onText?: (text: string) => void, signal?: AbortSignal): Promise<ModelReply> {
     const started = performance.now();
+    const { speedMode } = activeModes(this.config);
+    let served: string | null | undefined;
     let firstTokenMs: number | null = null;
     const mark = (): void => { firstTokenMs ??= performance.now() - started; };
     const body: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming = {
       model: this.config.model, messages: chatMessages(request, this.cacheBreakpoints()),
-      tools: this.tools(request).chat,
+      ...(speedMode === 'fast' ? { service_tier: 'fast' } : {}),
+      ...(request.purpose === 'review' ? {} : { tools: this.tools(request).chat }),
       ...(this.cacheBreakpoints() ? { prompt_cache_options: { mode: 'implicit' as const } } : {}),
       ...(this.config.maxOutputTokens !== null ? { [this.config.chatTokenLimit]: this.config.maxOutputTokens } : {}),
       ...(this.config.reasoningEffort ? { reasoning_effort: this.config.reasoningEffort as ReasoningEffort } : {}),
@@ -279,6 +309,7 @@ export class OpenAIProvider implements Provider {
       const toolCalls = new Map<number, { id: string; type: 'function'; function: { name: string; arguments: string } }>();
       const stream = await this.client.chat.completions.create({ ...body, stream: true, ...(this.config.chatStreamUsage ? { stream_options: { include_usage: true } } : {}) }, signal ? { signal } : {});
       for await (const chunk of stream) {
+        served = chunk.service_tier ?? served;
         readUsage(chunk.usage ?? undefined);
         const choice = chunk.choices[0];
         if (!choice) continue;
@@ -306,6 +337,7 @@ export class OpenAIProvider implements Provider {
       if (!message.content) message.content = null;
     } else {
       const response = await this.client.chat.completions.create(body, signal ? { signal } : {});
+      served = response.service_tier;
       const choice = response.choices[0];
       if (!choice) throw new HarnessError('EMPTY_RESPONSE', 'Provider returned no choices');
       const raw = choice.message as unknown as JsonObject;
@@ -327,6 +359,7 @@ export class OpenAIProvider implements Provider {
       }
       return { id: call.id, name: call.function.name, arguments: call.function.arguments };
     });
-    return { text: typeof message.content === 'string' ? message.content : String(message.refusal ?? ''), calls, replay: [message], usage, firstTokenMs };
+    return { text: typeof message.content === 'string' ? message.content : String(message.refusal ?? ''), calls, replay: [message], usage, firstTokenMs,
+      ...(speedMode === 'fast' ? { inference: speedReport(speedMode, served) } : {}) };
   }
 }

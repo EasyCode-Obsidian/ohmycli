@@ -1,9 +1,11 @@
 import { tr } from './i18n.js';
 import type { Config } from './config.js';
+import { deadlineExceeded, nativePersistent, remainingReasoningMs, turnDeadline } from './model-modes.js';
+import { applyReview, createGoal, goalReminder, recordEvidence, resumable, resumeGoal, reviewRequest, validateGoal, watchGoal, type GoalRun } from './goals.js';
 import {statSync} from 'node:fs';
 import { ContextManager, pendingCalls } from './context.js';
 import { canPreload } from './assembly.js';
-import { toolPreviewTokens } from './budget.js';
+import { budgetBounds, toolPreviewTokens } from './budget.js';
 import { Store, initialSessionTitle, newId } from './store.js';
 import { ToolRegistry } from './tools.js';
 import { ToolFailures, validateNewCalls } from './tool-batch.js';
@@ -15,9 +17,10 @@ import type { AskUser } from './interaction.js';
 import type { Approver } from './permissions/manager.js';
 import { redactSecrets } from './security.js';
 import { WORKSPACE_WRITE_TOOLS } from './prompts.js';
-import { HarnessError, type Metrics, type Provider, type RunEvent, type RunRecord, type Session, type ToolCall, type Usage } from './types.js';
+import { HarnessError, type GoalState, type Metrics, type Provider, type RunEvent, type RunRecord, type Session, type ToolCall, type TurnItem, type Usage } from './types.js';
 
 export interface RunHooks {
+  goal?: GoalRun['action'];
   onText?: (text: string) => void;
   onTool?: (name: string, ok: boolean) => void;
   onMetrics?: (metrics: Metrics) => void;
@@ -68,7 +71,13 @@ export class Harness {
     if (!text.trim()) throw new HarnessError('EMPTY_INPUT', 'Replacement instruction cannot be empty');
     previous.active = false;
     if (this.session.state.focus === previous.text || this.session.state.focus === this.tokens.clip(previous.text, 256)) this.session.state.focus = this.tokens.clip(text, 256);
-    this.session.instructions.push({ id: newId('instruction'), text, active: true, replaces: id });
+    const replacement = newId('instruction');
+    this.session.instructions.push({ id: replacement, text, active: true, replaces: id });
+    const goal = this.session.goal;
+    if (goal && resumable(goal) && goal.instructionIds.includes(id)) {
+      goal.instructionIds = goal.instructionIds.map(item => item === id ? replacement : item);
+      delete goal.pendingReview;
+    }
     this.store.event(this.session.id, 'instruction_replaced', { id, text });
     this.context.append(this.session, { kind: 'user', text: `The user superseded instruction ${id}. Its replacement is:\n${text}` });
   }
@@ -90,7 +99,14 @@ export class Harness {
       if (!this.session.instructions.length && !this.session.titleState && this.session.title === '新会话') {
         this.session.title = initialSessionTitle(text);
       }
-      this.session.instructions.push({ id: newId('instruction'), text, active: true, replaces: null });
+      const id = newId('instruction');
+      this.session.instructions.push({ id, text, active: true, replaces: null });
+      const goal = this.session.goal;
+      if (goal?.status === 'running') {
+        goal.instructionIds.push(id);
+        goal.stagnant = 0;
+        delete goal.pendingReview;
+      }
       // The complete directive is pinned above; the task label must not duplicate a large document.
       if (!this.session.state.focus) this.session.state.focus = this.tokens.clip(text, 256);
       if (queueId) this.store.consumeMessage(queueId);
@@ -201,6 +217,8 @@ export class Harness {
       hooks.onTool?.(call.name, ok);
       hooks.onEvent?.({ type: 'tool_end', sessionId: this.session.id, callId: call.id, name: call.name, ok, result, durationMs });
     }
+    const goal = this.session.goal;
+    if (goal?.status === 'running') recordEvidence(goal, results, this.tokens, this.config.repeatedFailureLimit);
   }
   private async executeTool(call: ToolCall, signal?: AbortSignal): Promise<CompletedTool> {
     const started = performance.now();
@@ -271,9 +289,56 @@ export class Harness {
     for (const { call, ok } of completed) this.failures.record(call, ok);
     this.recordTools(completed, hooks, run);
   }
+  private async review(goal: GoalState, run: RunRecord, hooks: RunHooks, remainingInput: number, poll: () => void): Promise<{ consumed: number; answer: string }> {
+    const eventId = goal.pendingReview!;
+    const candidate = this.store.getEvent(this.session.id, eventId).data as TurnItem;
+    if (candidate.kind !== 'assistant' || candidate.reply.calls.length) throw new HarnessError('GOAL_REVIEW_INVALID', tr('验收回复无效，已暂停。请检查后重试。'));
+    const answer = candidate.reply.text;
+    const limit = Math.min(8192, budgetBounds(this.config).effectiveMaxTokens);
+    const request = reviewRequest(this.session, answer, this.tokens, limit);
+    const estimated = this.context.requestTokens(request);
+    if (estimated > remainingInput) throw new HarnessError('RUN_TOKEN_BUDGET', tr('剩余输入预算不足以验收目标。'));
+    if (estimated > limit) throw new HarnessError('CONTEXT_BUDGET', tr('验收内容超过上下文上限。'));
+    hooks.onEvent?.({ type: 'review', sessionId: this.session.id });
+    const start = performance.now();
+    const timeout = AbortSignal.timeout(this.config.requestTimeoutMs);
+    const signal = hooks.signal ? AbortSignal.any([hooks.signal, timeout]) : timeout;
+    const reply = await this.provider.generate(request, undefined, signal);
+    const metrics: Metrics = { purpose: 'review', sessionId: this.session.id, runId: run.id, epoch: this.session.frame.epoch,
+      estimatedInputTokens: estimated, fullHistoryEstimate: 0, durationMs: performance.now() - start, firstTokenMs: reply.firstTokenMs,
+      requestedTools: 0, estimatedCost: usageCost(reply.usage, this.config.pricing), ...reply.usage };
+    this.recordUsage(run, hooks, metrics);
+    poll();
+    signal.throwIfAborted();
+    if (!this.acceptQueue(hooks)) {
+      applyReview(this.session, reply, answer, this.config.repeatedFailureLimit);
+      this.store.event(this.session.id, 'goal_review', { completed: goal.status === 'completed', reason: goal.reason });
+      if (goal.status === 'completed') run.replyEventId = eventId;
+      else this.context.append(this.session, { kind: 'notice', text: goalReminder(this.session, this.tokens) });
+    }
+    return { consumed: metrics.reported ? metrics.inputTokens : estimated, answer };
+  }
+  private recordUsage(run: RunRecord, hooks: RunHooks, metrics: Metrics): number {
+    run.inputTokens += metrics.inputTokens; run.outputTokens += metrics.outputTokens;
+    const metricId = this.store.metric(metrics);
+    this.store.saveRun(run); hooks.onMetrics?.(metrics);
+    hooks.onEvent?.({ type: 'metrics', sessionId: this.session.id, metrics });
+    return metricId;
+  }
   async run(text: string | null, hooks: RunHooks = {}): Promise<string> {
     if (this.running) throw new HarnessError('SESSION_BUSY', 'A model run is already active');
     if (this.session.archived) throw new HarnessError('SESSION_ARCHIVED', 'Restore this session before running it');
+    const native = nativePersistent(this.config);
+    const fresh = text !== null || this.store.queued(this.session.id).length > 0;
+    const existing = this.session.goal;
+    if (hooks.goal) validateGoal(this.session, hooks.goal);
+    if ((hooks.goal === 'start' || text !== null) && !text?.trim()) throw new HarnessError('EMPTY_INPUT', 'User input cannot be empty');
+    if (!fresh && existing?.status === 'stopped' && this.session.instructions.at(-1)?.id === existing.instructionIds.at(-1)) {
+      throw new HarnessError('GOAL_STOPPED', tr('目标已停止，请输入新任务。'));
+    }
+    const resuming = hooks.goal === 'resume' || !fresh && resumable(existing);
+    const automatic = this.config.persistentReasoning && !native && fresh && !resumable(existing);
+    const goal = resuming ? existing : hooks.goal === 'start' ? createGoal('goal') : automatic ? createGoal('persistent') : undefined;
     this.completedTurnPending = this.session.status === 'idle' && this.session.instructions.length > 0;
     this.running = true; this.failures.clear();
     const started = performance.now();
@@ -281,21 +346,51 @@ export class Harness {
     this.tools.waitingMs = 0;
     let spentInput = 0;
     let ttfsMs: number | null = null;
-    this.session.status = 'running'; this.store.saveSession(this.session); this.store.saveRun(run);
-    hooks.onEvent?.({ type: 'status', sessionId: this.session.id, status: 'running', message: tr('执行中') });
+    if (resuming && goal) resumeGoal(goal);
+    if (goal) this.session.goal = goal;
+    this.session.status = 'running';
+    this.store.transaction(() => { this.store.saveSession(this.session); this.store.saveRun(run); });
+    const control = goal ? watchGoal(this.store, this.session, run.id) : undefined;
+    const userSignal = control && hooks.signal ? AbortSignal.any([hooks.signal, control.signal]) : control?.signal ?? hooks.signal;
+    let executionCutoff: AbortSignal | undefined;
+    let cutoff: AbortSignal | undefined;
+    let currentDeadline: string | undefined;
+    const watchDeadline = (deadline?: string) => {
+      const remaining = remainingReasoningMs(deadline);
+      if (deadline && currentDeadline === deadline) return;
+      currentDeadline = deadline;
+      cutoff = AbortSignal.timeout(remaining);
+      hooks = { ...hooks, signal: AbortSignal.any([...(userSignal ? [userSignal] : []), ...(executionCutoff ? [executionCutoff] : []), cutoff]) };
+    };
     try {
+      hooks.onEvent?.({ type: 'status', sessionId: this.session.id, status: 'running', message: tr('执行中') });
+      if (goal) {
+        executionCutoff = AbortSignal.timeout(remainingReasoningMs(goal.deadline));
+        hooks = { ...hooks, signal: userSignal ? AbortSignal.any([userSignal, executionCutoff]) : executionCutoff };
+      }
+      if (native) watchDeadline(turnDeadline(this.session.frame)?.deadline);
       if (this.extensions) this.context.setInstructionPacks(this.extensions.instructionPacks.compose());
       const unfinished = pendingCalls(this.session.frame.items);
       if (unfinished.length) await this.resolveTools(unfinished, hooks, true, run);
+      if (resuming && !goal?.pendingReview) this.context.append(this.session, { kind: 'notice', text: goalReminder(this.session, this.tokens) });
       this.acceptQueue(hooks);
       if (text !== null) this.acceptUser(text, hooks);
       if (!this.session.instructions.length) throw new HarnessError('NO_TASK', 'Provide an initial user task');
       for (let round = 0; this.config.maxToolRounds === null || round < this.config.maxToolRounds; round++) {
+        control?.poll();
         hooks.signal?.throwIfAborted();
         this.acceptQueue(hooks);
         const beforeEpoch = this.session.frame.epoch;
         const preparationStarted = performance.now();
         const remainingInput = (this.config.maxRunInputTokens ?? Infinity) - spentInput;
+        if (goal?.pendingReview && control) {
+          const result = await this.review(goal, run, hooks, remainingInput, control.poll);
+          spentInput += result.consumed;
+          if (goal.status === 'completed') {
+            run.status = 'completed'; this.session.status = 'idle'; return result.answer;
+          }
+          continue;
+        }
         const prepare = () => this.context.prepare(this.session, this.tools.definitions(), false, remainingInput);
         let prepared = prepare();
         if (await this.preloadSearch(hooks)) prepared = prepare();
@@ -311,8 +406,7 @@ export class Harness {
         let partialText = '';
         let firstTextAt: number | null = null;
         let lastTextAt: number | null = null;
-        const timeout = AbortSignal.timeout(this.config.requestTimeoutMs);
-        const signal = hooks.signal ? AbortSignal.any([hooks.signal, timeout]) : timeout;
+        const signal = native ? hooks.signal : AbortSignal.any([...(hooks.signal ? [hooks.signal] : []), AbortSignal.timeout(this.config.requestTimeoutMs)]);
         try {
           reply = await this.provider.generate(prepared.request, value => {
             if (value && (firstTextAt !== null || /\S/u.test(value))) {
@@ -330,6 +424,7 @@ export class Harness {
         }
         for (const sent of sentGuidance) { const current = this.session.guidance.find(g => g.path === sent.path); if (current?.hash === sent.hash) current.acknowledgedHash = sent.hash; }
         const metrics: Metrics = { sessionId: this.session.id, runId: run.id, requestedTools: reply.calls.length, epoch: this.session.frame.epoch, estimatedInputTokens: prepared.estimatedTokens,
+          ...(reply.inference ? { inference: reply.inference } : {}),
           fullHistoryEstimate: prepared.fullHistoryEstimate, durationMs: performance.now() - requestStarted, firstTokenMs: reply.firstTokenMs,
           contextBreakdown: prepared.breakdown, preparationMs, ...(reply.streamTimings ? {streamTimings:reply.streamTimings} : {}), cache: prepared.cache, ...(reply.cacheHints ? { cacheHints: reply.cacheHints } : {}), estimatedCost: usageCost(reply.usage, this.config.pricing), ...reply.usage };
         if (ttfsMs === null && reply.text.trim()) ttfsMs = Math.max(0, performance.now() - started - this.tools.waitingMs);
@@ -341,34 +436,56 @@ export class Harness {
         }
         // Cache pricing belongs in usageCost. A token ceiling counts all reported input tokens.
         spentInput += reply.usage.reported ? reply.usage.inputTokens : prepared.estimatedTokens;
-        run.inputTokens += reply.usage.inputTokens; run.outputTokens += reply.usage.outputTokens;
-        const metricId = this.store.metric(metrics);
-        this.store.saveRun(run); hooks.onMetrics?.(metrics);
-        hooks.onEvent?.({ type: 'metrics', sessionId: this.session.id, metrics });
+        const metricId = this.recordUsage(run, hooks, metrics);
+        if (goal) goal.steps++;
+        control?.poll();
+        signal?.throwIfAborted();
         validateNewCalls(reply.calls, id => Boolean(this.store.toolRun(this.session.id, id)));
-        const replyEventId = this.context.append(this.session, { kind: 'assistant', reply }, false, metricId);
+        const item = { kind: 'assistant' as const, reply };
+        const replyEventId = goal && !reply.calls.length
+          ? this.store.transaction(() => {
+            const id = this.context.append(this.session, item, true, metricId);
+            goal.pendingReview = id;
+            this.store.saveSession(this.session);
+            return id;
+          }) : this.context.append(this.session, item, false, metricId);
         hooks.onEvent?.({ type: 'model_end', sessionId: this.session.id, text: reply.text, toolCalls: reply.calls.length });
         if (!reply.calls.length) {
-          if (this.acceptQueue(hooks)) continue;
+          if (this.acceptQueue(hooks)) {
+            if (native) watchDeadline();
+            continue;
+          }
+          if (goal) continue;
           run.replyEventId = replyEventId;
           run.status = 'completed'; this.session.status = 'idle'; return reply.text;
         }
+        if (native && reply.inference?.deadline) watchDeadline(reply.inference.deadline);
         const execute = () => this.resolveTools(reply.calls, hooks, false, run);
         if (this.store.queued(this.session.id).length) await execute();
         else await this.tools.withApprovals(reply.calls, hooks.signal, execute);
       }
       throw new HarnessError('ROUND_LIMIT', `Reached ${this.config.maxToolRounds} model rounds. State is saved; use /continue to resume.`);
     } catch (error) {
-      const interrupted = hooks.signal?.aborted === true;
+      const interrupted = userSignal?.aborted === true;
+      if (control?.signal.aborted) error = control.signal.reason;
+      if (!interrupted && cutoff?.aborted) error = deadlineExceeded();
+      if (!interrupted && executionCutoff?.aborted) error = new HarnessError('GOAL_DEADLINE', tr('目标执行窗口已到期，使用 /goal resume 开启新窗口。'));
       run.status = interrupted ? 'interrupted' : 'failed';
       run.error = redactSecrets(error instanceof Error ? error.message : String(error));
       this.session.status = interrupted ? 'interrupted' : 'failed';
+      if (goal?.status === 'running') {
+        goal.status = 'paused';
+        if (!interrupted) goal.reason = run.error;
+      }
+      if (goal?.status === 'stopped') this.session.status = 'idle';
       hooks.onEvent?.({ type: 'error', sessionId: this.session.id, message: run.error });
       throw error;
     } finally {
+      control?.close();
       this.extensions?.addons.emit('turn.end',{sessionId:this.session.id,status:run.status});
       run.durationMs = performance.now() - started; run.finishedAt = new Date().toISOString();
-      this.store.saveRun(run); this.store.saveSession(this.session); this.running = false;
+      this.store.transaction(() => { this.store.saveRun(run); this.store.saveSession(this.session); });
+      this.running = false;
       hooks.onEvent?.({ type: 'status', sessionId: this.session.id, status: this.session.status, message: this.session.status === 'idle' ? tr('等待输入') : this.session.status === 'interrupted' ? tr('已中断，可继续') : tr('执行失败，可检查后继续') });
     }
   }

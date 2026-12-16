@@ -8,6 +8,7 @@ function latestRun(conversation: Metrics[]) {
   const runId = conversation.at(-1)?.runId;
   if (!runId) return null;
   const rows = conversation.filter(metric => metric.runId === runId);
+  const work = rows.findLast(metric => !metric.purpose);
   const reported = rows.every(metric => metric.reported);
   const complete = reported && rows.every(metric => metric.inputTokensComplete !== false);
   const input = rows.reduce((sum, metric) => sum + metric.inputTokens, 0);
@@ -22,8 +23,8 @@ function latestRun(conversation: Metrics[]) {
     totalTokens: complete ? input + output : null, inputTokens: complete ? input : null, outputTokens: reported ? output : null,
     cachedTokens: cached, cacheWriteTokens: written, uncachedInputTokens: !complete || cached === null ? null : input - cached,
     estimatedCost: complete && rows.every(metric => metric.estimatedCost != null) ? rows.reduce((sum, metric) => sum + metric.estimatedCost!, 0) : null,
-    ttfsMs: rows.at(-1)?.turnSpeed?.ttfsMs ?? null, tps: rows.at(-1)?.turnSpeed?.tps ?? null,
-    modelMs: rows.reduce((sum, metric) => sum + metric.durationMs, 0), assembly: rows.at(-1)?.contextBreakdown?.assembly };
+    ttfsMs: work?.turnSpeed?.ttfsMs ?? null, tps: work?.turnSpeed?.tps ?? null,
+    modelMs: rows.reduce((sum, metric) => sum + metric.durationMs, 0), assembly: work?.contextBreakdown?.assembly };
 }
 
 /** Measured usage and local estimates stay separate; missing usage is never reported as zero cost. */
@@ -48,11 +49,13 @@ export function sessionEfficiency(metrics: Metrics[]) {
   const window = (rows: Metrics[]) => ({ requests: rows.length, meanInputTokens: mean(rows.filter(m => m.reported).map(m => m.inputTokens)),
     meanFirstTokenMs: mean(rows.flatMap(m => m.firstTokenMs === null ? [] : [m.firstTokenMs])), meanModelMs: mean(rows.map(m => m.durationMs)) });
   const usageComplete = metrics.length > 0 && measured.length === metrics.length && measured.every(metric => metric.inputTokensComplete !== false);
-  const turns = conversation.flatMap(metric => metric.runId && metric.turnSpeed ? [{ runId: metric.runId, ...metric.turnSpeed }] : []);
+  const speeds = new Map<string, NonNullable<Metrics['turnSpeed']>>();
+  for (const metric of conversation) if (metric.runId && metric.turnSpeed) speeds.set(metric.runId, metric.turnSpeed);
+  const turns = Array.from(speeds, ([runId, speed]) => ({ runId, ...speed }));
   const meanTtfsMs = mean(turns.flatMap(turn => turn.ttfsMs === null ? [] : [turn.ttfsMs]));
   const meanTps = mean(turns.flatMap(turn => turn.tps === null ? [] : [turn.tps]));
   return { requests: metrics.length, reportedRequests: measured.length, usageComplete,
-    latestRun: latestRun(conversation), turns, meanTtfsMs, meanTps,
+    latestRun: latestRun(metrics.filter(metric => !metric.purpose || metric.purpose === 'review')), turns, meanTtfsMs, meanTps,
     inputTokens, outputTokens: sum('outputTokens'), cachedTokens, cacheWriteTokens, ordinaryInputTokens, cacheWriteReportedRequests: writes.length,
     cacheReportedRequests: cacheSamples.length,
     cacheReadRatio: cacheInput > 0 ? ratioSamples.reduce((total, metric) => total + metric.cachedTokens, 0) / cacheInput : null,

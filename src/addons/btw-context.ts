@@ -37,7 +37,7 @@ function toolUpdate(call: ToolCall, result: string | undefined, ok: boolean | un
 
 export function mainActivity(session: Session, events: ConversationEvent[], progress?: ActivityState, summary?: string, live?: string): MainActivity {
   const status = progress ? { thinking: tr('思考中'), streaming: tr('输出中'), done: tr('已完成'), interrupted: tr('已中断'),
-    tool: tr('正在执行 {0}', cleanText(progress.toolName ?? '')), error: tr('失败') }[progress.phase]
+    review: tr('目标验收'), tool: tr('正在执行 {0}', cleanText(progress.toolName ?? '')), error: tr('失败') }[progress.phase]
     : { idle: tr('等待输入'), running: tr('执行中'), interrupted: tr('已中断'), failed: tr('失败') }[session.status];
   const updates: MainUpdate[] = [];
   function add(kind: MainUpdate['kind'], text?: string) {

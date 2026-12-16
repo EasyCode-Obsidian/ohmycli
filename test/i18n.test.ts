@@ -6,6 +6,8 @@ import { locale, setLanguage, systemLanguage, tr } from '../src/i18n.js';
 import { sessionEfficiency } from '../src/metrics.js';
 import { presentContextBudget } from '../src/budget.js';
 import { matchingCommands } from '../src/ui/commands.js';
+import { modeCommand } from '../src/model-modes.js';
+import { configSchema } from '../src/config.js';
 import { messageLines } from '../src/ui/messages.js';
 import { efficiencyLines, panelLines, requestLines } from '../src/ui/panels.js';
 import { settingGroups, settingsLines } from '../src/ui/settings.js';
@@ -35,6 +37,33 @@ test('all translations preserve placeholders and never translate interpolated us
   assert.equal(matchingCommands('/help')[0]?.description, 'Shortcuts & commands');
   setLanguage('zh');
   assert.equal(matchingCommands('/help')[0]?.description, '快捷键与命令');
+});
+
+test('model modes expose only compatible settings, commands and completions', () => {
+  const config = configSchema.parse({});
+  const settings = () => settingGroups('active', config).flatMap(group => group.settings);
+  const keys = () => settings().map(item => item.key);
+  assert.ok(keys().includes('persistentReasoning'));
+  assert.deepEqual(matchingCommands('/speed u').map(item => item.insertText), ['/speed ultrafast']);
+  assert.equal(modeCommand(config, '/speed', '').changes, undefined);
+  Object.assign(config, modeCommand(config, '/speed', 'ultrafast').changes, modeCommand(config, '/persistent', 'on').changes);
+  assert.ok(config.persistentReasoning);
+  assert.equal(config.speedMode, 'ultrafast');
+  assert.deepEqual(matchingCommands('/goal re').map(item => item.insertText), ['/goal resume']);
+  assert.ok(keys().includes('reasoningEffort'));
+  Object.assign(config, modeCommand(config, '/persistent', 'native').changes);
+  assert.ok(!keys().some(key => ['reasoningEffort', 'requestTimeoutMs', 'streamRetries'].includes(key)));
+  config.provider = 'claude';
+  assert.throws(() => modeCommand(config, '/persistent', 'native'), { code: 'UNSUPPORTED_MODE' });
+  assert.ok(keys().includes('persistentReasoning'));
+  assert.equal(modeCommand(config, '/persistent', 'on').changes?.persistentBackend, 'cli');
+  assert.ok(keys().includes('claudeAdaptiveThinking'));
+  const effort = settings().find(item => item.key === 'reasoningEffort');
+  assert.ok(effort?.kind === 'choice');
+  assert.deepEqual(effort.choices.map(choice => choice.value), ['', 'low', 'medium', 'high', 'xhigh', 'max']);
+  config.provider = 'gemini';
+  assert.ok(keys().includes('persistentReasoning'));
+  assert.ok(!keys().some(key => ['reasoningEffort', 'speedMode', 'claudeAdaptiveThinking'].includes(key)));
 });
 
 test('both languages fit narrow panels, tool previews, settings and performance reports', async context => {

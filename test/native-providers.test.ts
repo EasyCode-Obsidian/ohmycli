@@ -58,6 +58,38 @@ function respond(response: ServerResponse, body: unknown) {
   response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
 }
 
+for (const protocol of ['chat', 'responses', 'claude', 'gemini'] as const) {
+  test('CLI persistence and goals use ordinary ' + protocol + ' requests with isolated tool-free review', async context => {
+    const { origin, requests } = await endpoint(context, (round, response) => {
+      const met = round === 4;
+      const text = round % 2 ? round === 1 ? 'draft' : 'verified' : JSON.stringify({
+        status: met ? 'complete' : 'continue', reason: met ? 'verified' : 'missing the conclusion',
+        checks: [{ criterion: 'conclusion', met, evidence: met ? 'verified' : 'absent' }],
+      });
+      if (protocol === 'responses') return respond(response, { status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }] });
+      if (protocol === 'chat') return respond(response, { choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: text } }] });
+      if (protocol === 'claude') return respond(response, { stop_reason: 'end_turn', content: [{ type: 'text', text }] });
+      respond(response, { candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }] });
+    });
+    const sample = fixture([], { provider: protocol, baseURL: origin, model: 'custom', stream: false, persistentReasoning: true });
+    context.after(() => sample.close());
+    const provider = createProvider(sample.config, key);
+    const session = sample.store.createSession(provider.identity);
+    const harness = new Harness(sample.store, sample.config, provider, session);
+    assert.equal(await harness.run('Write a conclusion'), 'verified');
+    assert.equal(requests.length, 4);
+    for (const [index, { body }] of requests.entries()) {
+      assert.doesNotMatch(JSON.stringify(body), /"persistent"|"clock"|reasoning_deadline/);
+      if (index % 2) {
+        assert.match(JSON.stringify(body), /ohmycli acceptance review/);
+        assert.equal((body.tools as unknown[] | undefined)?.length ?? 0, 0);
+      } else assert.match(JSON.stringify(body), /ohmycli persistent execution/);
+    }
+    assert.match(JSON.stringify(requests[2]?.body), /missing the conclusion/);
+    assert.equal(session.goal?.status, 'completed');
+  });
+}
+
 test('Claude downgrades a rejected 1h TTL to 5m, keeps the prompt and remembers the accepted setting', async context => {
   const { origin, requests } = await endpoint(context, (round, response) => {
     if (round === 1) response.writeHead(422, { 'Content-Type': 'application/json' }).end(JSON.stringify({
@@ -125,6 +157,86 @@ function streamResponse(response: ServerResponse, events: unknown[], named = fal
   }
   response.end();
 }
+
+test('persistent requests outlast the normal timeout but still stop immediately on user cancellation', async context => {
+  const controller = new AbortController();
+  const { origin, requests } = await endpoint(context, (round, response) => {
+    if (round > 1) return controller.abort(new Error('manual stop'));
+    setTimeout(() => respond(response, { status: 'completed', output: [
+      { type: 'reasoning_deadline', id: 'rd_1', deadline: new Date(Date.now() + 60_000).toISOString(), reason: 'activated' },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] },
+    ] }), 1200);
+  });
+  const sample = fixture([], { provider: 'responses', model: 'test', baseURL: origin, persistentReasoning: true, persistentBackend: 'native', requestTimeoutMs: 1000, stream: false });
+  context.after(() => sample.close());
+  const provider = createProvider(sample.config, key);
+  const session = sample.store.createSession(provider.identity);
+  const harness = new Harness(sample.store, sample.config, provider, session);
+  assert.equal(await harness.run('Slow reply'), 'done');
+  await assert.rejects(harness.run('Stop me', { signal: controller.signal }), /manual stop/);
+  assert.equal(sample.store.getSession(session.id).status, 'interrupted');
+  assert.equal(requests.length, 2);
+});
+
+test('persistent turns survive tool checkpoints and session reload without resetting the server deadline', async context => {
+  const deadline = { type: 'reasoning_deadline', id: 'rd_1', deadline: new Date(Date.now() + 60_000).toISOString(), reason: 'activated' } as const;
+  const { origin, requests } = await endpoint(context, (round, response) => {
+    const output = round === 1 ? [deadline, { type: 'function_call', call_id: 'read_1', name: 'file_read', arguments: JSON.stringify(args('one.txt')) }]
+      : [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] }];
+    respond(response, { status: 'completed', output });
+  });
+  const sample = fixture([], { provider: 'responses', model: 'test', baseURL: origin, persistentReasoning: true, persistentBackend: 'native', stream: false, maxToolRounds: 1, preloadFiles: false });
+  context.after(() => sample.close());
+  writeFileSync(join(sample.root, 'one.txt'), 'one');
+  const provider = createProvider(sample.config, key);
+  const session = sample.store.createSession(provider.identity);
+  const harness = new Harness(sample.store, sample.config, provider, session);
+  await assert.rejects(harness.run('Review the document'), { code: 'ROUND_LIMIT' });
+  assert.equal(sample.store.toolRun(session.id, 'read_1')?.status, 'finished');
+  harness.checkpoint('compact');
+  const restored = sample.store.getSession(session.id);
+  assert.deepEqual(restored.frame.reasoningDeadline, deadline);
+  const resumed = new Harness(sample.store, sample.config, provider, restored);
+  assert.equal(await resumed.run(null), 'done');
+  assert.deepEqual((requests[1]?.body.input as JsonObject[]).filter(item => item.type === 'reasoning_deadline'), [deadline]);
+  assert.equal(sample.store.metrics(session.id).at(-1)?.inference?.deadline, deadline.deadline);
+  resumed.checkpoint('final');
+  assert.equal(restored.frame.reasoningDeadline, undefined);
+  restored.frame.reasoningDeadline = { ...deadline, type: 'reasoning_deadline', deadline: new Date(0).toISOString() };
+  await assert.rejects(resumed.run(null), { code: 'REASONING_DEADLINE' });
+  assert.equal(requests.length, 2);
+});
+
+test('Claude Fast is opt-in and compatible with adaptive thinking, effort and cache control', async context => {
+  const message = { id: 'msg', role: 'assistant', type: 'message', stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }], usage: { speed: 'fast', output_tokens: 2, input_tokens: 1 } };
+  const { origin, requests } = await endpoint(context, (round, result) => {
+    if (round !== 1) return respond(result, message);
+    streamResponse(result, [
+      { type: 'message_start', message: { ...message, content: [], stop_reason: null } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } }, { type: 'message_stop' },
+    ], true);
+  });
+  const request = { system: 'Stable', snapshot: '{}', items: [], tools: [] };
+  for (const stream of [true, false]) {
+    const config = configSchema.parse({ provider: 'claude', model: 'alias', baseURL: origin, stream, speedMode: 'fast', claudeAdaptiveThinking: true, reasoningEffort: 'max', persistentReasoning: true });
+    const answer = await createProvider(config, key).generate(request);
+    assert.deepEqual(answer.inference, { speed: 'fast', served: 'fast' });
+    const { body, headers } = requests.at(-1)!;
+    assert.equal(body.speed, 'fast');
+    assert.equal(headers['anthropic-beta'], 'fast-mode-2026-02-01');
+    assert.deepEqual(body.thinking, { type: 'adaptive' });
+    assert.deepEqual(body.output_config, { effort: 'max' });
+    assert.match(JSON.stringify(body), /cache_control/);
+    assert.doesNotMatch(JSON.stringify(body), /service_tier|persistent|clock/);
+  }
+  const config = configSchema.parse({ provider: 'claude', model: 'alias', baseURL: origin, stream: false });
+  await createProvider(config, key).generate(request);
+  assert.equal(requests.at(-1)!.headers['anthropic-beta'], undefined);
+  assert.doesNotMatch(JSON.stringify(requests.at(-1)!.body), /speed|thinking|output_config/);
+});
 
 test('Gemini does not request thoughts and keeps signed parts separate from visible text', async context => {
   const output = { candidates: [{ content: { parts: [{ thought: true, text: '步骤概览', thoughtSignature: 'opaque' }, { text: '结果' }] }, finishReason: 'STOP' }] };

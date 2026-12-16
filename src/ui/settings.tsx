@@ -5,6 +5,7 @@ import stringWidth from 'string-width';
 import { budgetBounds, outputReserve, parseCompressionThreshold, parseTokenAmount } from '../budget.js';
 import { defaultAssistantName, defaultModelContextTokens, defaultUserName, type Config } from '../config.js';
 import type { EditableSettings } from '../controller.js';
+import { activeModes, claudeEffort, nativePersistent } from '../model-modes.js';
 import { scopeLabels, storageScopes } from '../scopes.js';
 import { terminalText } from '../security.js';
 import { Action } from './chrome.js';
@@ -18,7 +19,7 @@ import { lines, oneLine, type DisplayLine, type Tone } from './view.js';
 type SettingKey = keyof EditableSettings;
 type SwitchKey = { [K in SettingKey]: EditableSettings[K] extends boolean ? K : never }[SettingKey];
 type ChoiceKey = 'storageScope' | 'provider' | 'contextBudgetMode' | 'contextAssembly' | 'chatTokenLimit' | 'promptCacheScope' | 'promptCacheBreakpoints'
-  | 'promptCacheTTL' | 'permissionMode' | 'streamRetries' | 'reasoningEffort' | 'language';
+  | 'promptCacheTTL' | 'permissionMode' | 'streamRetries' | 'reasoningEffort' | 'speedMode' | 'persistentReasoning' | 'language';
 type ChoiceSetting = { kind: 'choice'; key: ChoiceKey; choices: readonly ChoiceOption[] };
 type ValueSetting = {
   label: string;
@@ -86,12 +87,24 @@ const groups = localized((): { label: string; settings: Setting[] }[] => [
     { key: 'baseURL', label: tr('API 地址'), kind: 'text', hint: tr('填写对应协议的 HTTP(S) 基础地址。') },
     { key: 'apiKeyEnv', label: tr('密钥变量名'), kind: 'environment', hint: tr('填写环境变量名，例如 OPENAI_API_KEY。') },
     { key: 'stream', label: tr('流式输出'), kind: 'switch' },
+    { key: 'speedMode', label: tr('推理速度'), kind: 'choice', hint: tr('加速可能额外收费，需要模型和账号支持。实际档位见会话用量。'), choices: [
+      { value: 'auto', label: tr('服务端默认') },
+      { value: 'fast', label: 'Fast', detail: tr('优先加速') },
+      { value: 'ultrafast', label: 'Ultrafast', detail: tr('需单独开通') },
+    ] },
+    { key: 'persistentReasoning', label: tr('持久推理'), kind: 'choice', hint: tr('CLI 自动验收和续跑，最长 24 小时。需保持终端开启，可能增加费用。原生模式仅限 Responses，取代推理强度。'), choices: [
+      { value: 'false', label: tr('关闭') }, { value: 'true', label: tr('CLI 自动续跑') }, { value: 'native', label: tr('GPT 原生') },
+    ] },
+    { key: 'claudeAdaptiveThinking', label: tr('Claude 自适应思考'), kind: 'switch' },
     { key: 'reasoningEffort', label: tr('推理强度'), kind: 'choice', hint: tr('填写服务端支持的推理强度。'), choices: [
       { value: '', label: tr('服务端默认') },
+      { value: 'none', label: tr('无'), detail: 'none' },
+      { value: 'minimal', label: tr('最低'), detail: 'minimal' },
       { value: 'low', label: tr('低'), detail: 'low' },
       { value: 'medium', label: tr('中'), detail: 'medium' },
       { value: 'high', label: tr('高'), detail: 'high' },
       { value: 'xhigh', label: tr('很高'), detail: 'xhigh' },
+      { value: 'max', label: tr('最高'), detail: 'max' },
       { value: null, label: tr('自定义…') },
     ] },
     { key: 'requestTimeoutMs', label: tr('请求超时'), kind: 'seconds', hint: tr('单位为秒，最少 1 秒。') },
@@ -167,9 +180,14 @@ const groups = localized((): { label: string; settings: Setting[] }[] => [
 
 const legacyKey = new Set<SettingKey>(['provider', 'model', 'baseURL', 'apiKeyEnv']);
 export function settingGroups(interfaceName: string | undefined, config: EditableSettings) {
+  const native = nativePersistent(config);
   return groups().map(group => ({ ...group, settings: group.settings.filter(setting => {
     if (setting.kind === 'navigate') return setting.key !== 'clearApprovals' || config.permissionMode === 'standard';
     if (setting.key === 'webSearch') return config.permissionMode !== 'readonly';
+    if (setting.key === 'speedMode') return config.provider !== 'gemini';
+    if (setting.key === 'claudeAdaptiveThinking') return config.provider === 'claude';
+    if (setting.key === 'reasoningEffort') return config.provider !== 'gemini' && !native;
+    if (setting.key === 'requestTimeoutMs' || setting.key === 'streamRetries') return !native;
     if (interfaceName && legacyKey.has(setting.key)) return false;
     if (setting.key === 'promptCacheKey' || setting.key === 'promptCacheScope') return config.provider === 'chat' || config.provider === 'responses';
     if (setting.key === 'chatStreamUsage') return config.provider === 'chat';
@@ -179,6 +197,12 @@ export function settingGroups(interfaceName: string | undefined, config: Editabl
     if (setting.key === 'minContextTokens') return config.contextBudgetMode === 'adaptive';
     if (setting.key === 'softContextTokens') return config.contextBudgetMode === 'fixed';
     return true;
+  }).map(setting => {
+    if (setting.kind !== 'choice') return setting;
+    if (setting.key === 'persistentReasoning' && config.provider !== 'responses') return { ...setting, choices: setting.choices.filter(choice => choice.value !== 'native') };
+    if (setting.key === 'speedMode' && config.provider !== 'responses') return { ...setting, choices: setting.choices.filter(choice => choice.value !== 'ultrafast') };
+    if (setting.key === 'reasoningEffort' && config.provider === 'claude') return { ...setting, choices: setting.choices.filter(choice => choice.value === '' || choice.value && claudeEffort(choice.value)) };
+    return setting;
   }) }));
 }
 
@@ -205,6 +229,9 @@ export function editField(edit: FieldEdit, text: string, key: EditorKey, width: 
 
 export function settingInput(setting: ValueSetting, config: EditableSettings): string {
   const value = config[setting.key];
+  if (setting.key === 'speedMode') return activeModes(config).speedMode;
+  if (setting.key === 'persistentReasoning' && nativePersistent(config)) return 'native';
+  if (setting.kind === 'choice' && setting.key === 'reasoningEffort' && config.provider === 'claude' && !setting.choices.some(choice => choice.value === value)) return '';
   if (setting.key === 'uiAssistantName' && value === defaultAssistantName || setting.key === 'uiUserName' && value === defaultUserName) return '';
   if (setting.key === 'promptCacheBreakpoints' && value === 'on') return 'explicit';
   if (value == null) return '';
@@ -223,6 +250,7 @@ export function settingChanges(setting: ValueSetting, input: string): Partial<Ed
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) throw new Error(tr('请输入环境变量名，例如 OPENAI_API_KEY。'));
       return { apiKeyEnv: value };
     case 'choice':
+      if (setting.key === 'persistentReasoning') return { persistentReasoning: value !== 'false', persistentBackend: value === 'native' ? 'native' : 'cli' };
       return setting.key === 'streamRetries' ? { streamRetries: Number(value) } : { [setting.key]: value };
     case 'threshold':
       return { compressionThreshold: parseCompressionThreshold(value || '80%') };

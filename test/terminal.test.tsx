@@ -383,6 +383,13 @@ test('Settings groups controls, confirms choices and preserves text edits on res
   assert.equal(controller.config.uiScrollLines, 6);
   await click('模型与请求');
   assert.doesNotMatch(screen(), /界面动效/);
+  assert.match(screen(), /持久推理/);
+  assert.doesNotMatch(screen(), /自适应思考/);
+  await click('推理速度');
+  assert.doesNotMatch(screen(), /Ultrafast/);
+  await click('Fast');
+  assert.equal(controller.config.speedMode, 'fast');
+  assert.equal(controller.selectedId, initial);
   await click('流式重试次数'); await press('\u001b[B');
   assert.equal(controller.config.streamRetries, 1);
   await press('\u001b');
@@ -489,6 +496,7 @@ test('Settings groups controls, confirms choices and preserves text edits on res
   assert.equal(reloaded.uiMouse, true);
   assert.equal(reloaded.uiScrollLines, 6);
   assert.equal(reloaded.streamRetries, 2);
+  assert.equal(reloaded.speedMode, 'fast');
   assert.equal(reloaded.compressionThreshold, '75%');
   assert.equal(reloaded.maxContextTokens, 100_000);
   assert.equal(reloaded.maxOutputTokens, null);
@@ -809,6 +817,38 @@ test('automatic titles replace legacy names and keep working after switching ses
   clickText(stdin, screen(), '会话用量'); await flush();
   assert.match(screen(), /累计用量/);
   assert.equal(f.provider.requests.length, 2);
+});
+
+test('session usage opens the context snapshot after dialogue compression without losing the draft', async t => {
+  const f = fixture([], { uiAnimations: false });
+  f.session.instructions = [
+    { id: 'old', active: false, text: '已替换的要求', replaces: null },
+    { id: 'instruction-check', active: true, text: '保留原始表头', replaces: 'old' },
+  ];
+  f.session.frame.toolProfile = 'dialogue';
+  f.session.frame.toolNames = [];
+  f.harness.context.checkpoint(f.session, 'compact dialogue', true, undefined, '继续');
+  const snapshot = f.session.frame.snapshot;
+  assert.deepEqual(JSON.parse(snapshot).activeUserDirectives, [{ text: '保留原始表头' }]);
+  const controller = new AgentController(f.store, f.config, () => f.provider, f.session.id);
+  const terminal = new xterm.Terminal({ cols: 100, rows: 30, allowProposedApi: true, convertEol: true });
+  const stdout = new TerminalOutput(terminal); const stdin = new TerminalInput(); const input = new MouseInputTap(stdin);
+  const app = render(<TerminalApp controller={controller} />, { stdout, stdin, stderr: stdout, interactive: true, alternateScreen: true,
+    exitOnCtrlC: false, patchConsole: false, maxFps: 60, kittyKeyboard: { mode: 'disabled' } });
+  const flush = async () => { await tick(); await app.waitUntilRenderFlush(); await new Promise<void>(resolve => terminal.write('', resolve)); };
+  const screen = () => Array.from({ length: terminal.rows }, (_, row) => terminal.buffer.active.getLine(row)?.translateToString(true) ?? '').join('\n');
+  t.after(async () => { app.unmount(); await app.waitUntilExit(); await controller.close(); input.dispose(); stdin.destroy(); stdout.destroy(); terminal.dispose(); f.close(); });
+  await flush();
+  stdin.write('未发送的草稿'); await flush();
+  clickText(stdin, screen(), '会话用量'); await flush();
+  assert.match(screen(), /累计用量/);
+  clickText(stdin, screen(), '上下文约'); await flush();
+  assert.match(screen(), /上下文快照[\s\S]*instruction-check[\s\S]*保留原始表头/);
+  assert.doesNotMatch(screen(), /undefined|已替换的要求/);
+  clickText(stdin, screen(), '返回 Esc'); await flush();
+  assert.match(screen(), /累计用量[\s\S]*未发送的草稿/);
+  assert.equal(f.store.getSession(f.session.id).frame.snapshot, snapshot);
+  assert.equal(f.provider.requests.length, 0);
 });
 
 test('recent and full session lists offer independent mouse actions in docked and narrow layouts', async t => {
